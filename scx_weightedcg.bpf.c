@@ -16,6 +16,24 @@ const volatile u64 cgrp_slice_ns;
 const volatile u64 task_slice_ns;
 const volatile s32 cpu_numa_node[MAX_CPUS];
 
+/*
+ * scx_bpf_dsq_move_to_local() gained @enq_flags in Linux 7.1 as the new kfunc
+ * scx_bpf_dsq_move_to_local___v2(), and the compat macro of
+ * tools/sched_ext/include changed from one to two arguments with it. Declare
+ * both kfuncs under our own names, so that the scheduler builds against the
+ * sched_ext headers before and after 7.1.
+ * libbpf resolves a kfunc by its name up to the last "___".
+ */
+bool scx_bpf_dsq_move_to_local___ufs_v1(u64 dsq_id) __ksym __weak;
+bool scx_bpf_dsq_move_to_local___v2___ufs_v2(u64 dsq_id, u64 enq_flags) __ksym __weak;
+
+static __always_inline bool ufs_dsq_move_to_local(u64 dsq_id)
+{
+    if (bpf_ksym_exists(scx_bpf_dsq_move_to_local___v2___ufs_v2))
+        return scx_bpf_dsq_move_to_local___v2___ufs_v2(dsq_id, 0);
+    return scx_bpf_dsq_move_to_local___ufs_v1(dsq_id);
+}
+
 const u32 NR_CPUS_LOG = 96;
 #if RT_ACTIVE_CHECK
 const u64 BK_ACTIVE_SLICE_NS = 20000ULL;
@@ -2351,7 +2369,7 @@ static bool dispatch_partition(u32 cpu, struct cpu_ctx *cpuc)
         if (cpu_cls(cpu, 0) == CPU_RT)
             return false;
         cnt_inc_pending(cpuc, cpu);
-        if (cpu_cls(cpu, 0) != CPU_RT && scx_bpf_dsq_move_to_local(id)) {
+        if (cpu_cls(cpu, 0) != CPU_RT && ufs_dsq_move_to_local(id)) {
             cpuc->fallback_round = round + 1;
             return true;
         }
@@ -3096,9 +3114,9 @@ static bool try_pick_next_cgroup(u64 *cgidp, struct bpf_rb_root *cgv_tree, s32 c
 
     u64 enq_count =__sync_fetch_and_add(&cgc->enq_count, 0);
 
-    if (scx_bpf_dsq_move_to_local(cgid))
+    if (ufs_dsq_move_to_local(cgid))
     {
-        if ( cpu < NR_CPUS_LOG ) log("\t\ttry_pick_next_cgroup: scx_bpf_dsq_move_to_local(%llu, %d) SUCCEEDED (is RT tree %d) (enq_count=%llu)", cgc->rt_class, cgid, cpu, &cgv_tree_rt == cgv_tree, enq_count);
+        if ( cpu < NR_CPUS_LOG ) log("\t\ttry_pick_next_cgroup: ufs_dsq_move_to_local(%llu, %d) SUCCEEDED (is RT tree %d) (enq_count=%llu)", cgc->rt_class, cgid, cpu, &cgv_tree_rt == cgv_tree, enq_count);
 
         if (cpuc)
         {
@@ -3109,7 +3127,7 @@ static bool try_pick_next_cgroup(u64 *cgidp, struct bpf_rb_root *cgv_tree, s32 c
     {
         cnt_dec_pending(cpuc, cpu, 0, cgid);
 
-        if ( cpu < NR_CPUS_LOG ) log("\t\ttry_pick_next_cgroup: scx_bpf_dsq_move_to_local(%llu, %d) FAILED (is RT tree %d) (enq_count=%llu)", cgc->rt_class, cgid, cpu, &cgv_tree_rt == cgv_tree, enq_count);
+        if ( cpu < NR_CPUS_LOG ) log("\t\ttry_pick_next_cgroup: ufs_dsq_move_to_local(%llu, %d) FAILED (is RT tree %d) (enq_count=%llu)", cgc->rt_class, cgid, cpu, &cgv_tree_rt == cgv_tree, enq_count);
 
         if ( enq_count == 0 )
         {
@@ -3371,10 +3389,10 @@ void BPF_STRUCT_OPS(dispatch, s32 cpu, struct task_struct *prev)
             goto pick_next_cgroup;
         }
         
-        if (scx_bpf_dsq_move_to_local(cpuc->cur_bk_cgid)) {
+        if (ufs_dsq_move_to_local(cpuc->cur_bk_cgid)) {
             stat_inc(STAT_CNS_KEEP);
 
-            log("\tdispatch: scx_bpf_dsq_move_to_local(%llu, %d) SUCCEEDED in KEEP path", 0, cpuc->cur_bk_cgid, cpu);
+            log("\tdispatch: ufs_dsq_move_to_local(%llu, %d) SUCCEEDED in KEEP path", 0, cpuc->cur_bk_cgid, cpu);
 
             if ( cgrp )
             {
@@ -3450,7 +3468,7 @@ pick_next_cgroup:
 			cls = cpu_cls(cpu, 0);
 			if ( cls != CPU_RT )
 			{
-				if (scx_bpf_dsq_move_to_local(FALLBACK_DSQ)) {
+				if (ufs_dsq_move_to_local(FALLBACK_DSQ)) {
 					return;
 				}
 			}

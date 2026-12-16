@@ -13,6 +13,8 @@ KERNEL_SRC_DIR := linux-$(BASVER)
 # --- loader config ---
 CC      ?= cc
 CFLAGS = -O2 -g -std=gnu11
+# BPF ISA v3 for the 32-bit atomics (__sync_* on u32); older clang defaults to v1
+BPF_CFLAGS = $(CFLAGS) -mcpu=v3
 PKGCONF ?= pkg-config
 LIBBPF_CFLAGS := $(shell $(PKGCONF) --cflags libbpf)
 LIBBPF_LIBS   := $(shell $(PKGCONF) --libs   libbpf)
@@ -24,9 +26,10 @@ NUMA_LIBS     := $(shell $(PKGCONF) --libs   numa)
 all: build stop loader start_loader
 
 build: $(SCHED_NAME).c
-	clang $(CFLAGS) -target bpf \
+	clang $(BPF_CFLAGS) -target bpf \
 	  -I . \
 	  -I $(KERNEL_SRC_DIR)/tools/sched_ext/include \
+	  -I $(KERNEL_SRC_DIR)/tools/sched_ext/include/bpf-compat \
 	  -c $(SCHED_NAME).c -o $(SCHED_NAME).o
 	bpftool gen skeleton $(SCHED_NAME).o > $(SCHED_NAME).skel.h
 
