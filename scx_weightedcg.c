@@ -193,9 +193,16 @@ static void read_stats(struct scx_weightedcg_bpf *skel, __u64 *stats)
 }
 
 #if LOCK_HINTING
+#define POSTGRES_RB_PATH "/sys/fs/bpf/postgres_rb"
+
+/*
+ * Pin postgres_rb, replacing the pin of a previous run. Called only after
+ * the scheduler is attached: a second loader, which the kernel refuses while
+ * a scheduler runs, must not take the pin away from the running scheduler.
+ */
 static int pin_postgres_rb(struct scx_weightedcg_bpf *skel)
 {
-	const char *path = "/sys/fs/bpf/postgres_rb";
+	const char *path = POSTGRES_RB_PATH;
 	int err;
 
 	if (unlink(path) != 0 && errno != ENOENT) {
@@ -223,6 +230,31 @@ static int pin_postgres_rb(struct scx_weightedcg_bpf *skel)
 	}
 
 	return 0;
+}
+
+static __u32 map_id(int fd)
+{
+	struct bpf_map_info info = {};
+	__u32 len = sizeof(info);
+
+	return bpf_obj_get_info_by_fd(fd, &info, &len) ? 0 : info.id;
+}
+
+/*
+ * Remove the pin if it is still our map. The pin of another loader stays:
+ * the pin always belongs to the scheduler that runs.
+ */
+static void unpin_postgres_rb(struct scx_weightedcg_bpf *skel)
+{
+	__u32 id = map_id(bpf_map__fd(skel->maps.postgres_rb));
+	int fd = bpf_obj_get(POSTGRES_RB_PATH);
+
+	if (fd < 0)
+		return;
+	if (id && map_id(fd) == id && unlink(POSTGRES_RB_PATH) != 0)
+		fprintf(stderr, "WARNING: unlink(%s) failed: %s\n",
+			POSTGRES_RB_PATH, strerror(errno));
+	close(fd);
 }
 #endif
 
@@ -262,11 +294,13 @@ restart:
 	       dump_cgrps);
 
 	SCX_OPS_LOAD(skel, weightedcg_ops, scx_weightedcg_bpf, uei);
-#if LOCK_HINTING
-	if (pin_postgres_rb(skel))
-		return 1;
-#endif
 	link = SCX_OPS_ATTACH(skel, weightedcg_ops, scx_weightedcg_bpf);
+#if LOCK_HINTING
+	if (pin_postgres_rb(skel)) {
+		bpf_link__destroy(link);
+		return 1;
+	}
+#endif
 
 	while (!exit_req && !UEI_EXITED(skel, uei)) {
 		__u64 acc_stats[STAT_NR];
@@ -338,6 +372,9 @@ restart:
 		nanosleep(&intv_ts, NULL);
 	}
 
+#if LOCK_HINTING
+	unpin_postgres_rb(skel);
+#endif
 	bpf_link__destroy(link);
 	ecode = UEI_REPORT(skel, uei);
 	scx_weightedcg_bpf__destroy(skel);
