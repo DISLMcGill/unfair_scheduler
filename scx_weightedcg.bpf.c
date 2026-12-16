@@ -25,6 +25,8 @@ u64 cvtime_now;
 u64 fallback_vtime_now;
 #endif
 
+#define LOCAL_PARTITIONS (WEIGHTED_FALLBACK_DSQ && PIN_TASKS && RT_ACTIVE_CHECK && !LOCK_HINTING && !DEBUG)
+
 UEI_DEFINE(uei);
 
 struct {
@@ -47,6 +49,9 @@ struct cpu_ctx {
     u64			cur_bk_cgid;
     u64			cur_bk_at;
 
+#if LOCAL_PARTITIONS
+    u32         fallback_round;
+#endif
     u64         rt_cnt;
 #if LOCK_HINTING
     u64         pi_boost_cnt;
@@ -126,6 +131,9 @@ struct task_ctx {
 
 #if WEIGHTED_FALLBACK_DSQ
     u64     fallback_slice_ns;
+#if LOCAL_PARTITIONS
+    u8      shared_only;
+#endif
     u8      fallback_weighted; // task is resident in weighted fallback DSQ
 #endif
 
@@ -212,6 +220,8 @@ static __always_inline void decrement_enq_count( struct task_ctx *taskc, struct 
     if (!taskc || !cgc ) return;
 
     u64 task_cgid = taskc->enq_cgid;
+    if (!task_cgid)
+        return;
 
     // Win once per residency: cgid -> 0
     u64 enq_cgid = __sync_val_compare_and_swap(&taskc->enq_cgid, task_cgid, 0);
@@ -2040,6 +2050,72 @@ static void set_bypassed_at(struct task_struct *p, struct task_ctx *taskc)
 	taskc->bypassed_at = p->se.sum_exec_runtime ?: (u64)-1;
 }
 
+#if PIN_TASKS && !LOCK_HINTING && !DEBUG
+/* When no other foreground task is queued, an idle CPU and a CPU
+ * running background work both take the same preempting local enqueue.
+ * Claim the first RT slot atomically. Contention still uses RT vtime.
+ */
+static __always_inline s32 try_wake_assigned_rt(struct task_struct *p,
+                                               struct task_ctx *taskc)
+{
+    struct rt_task_assignment *asn;
+    struct cpu_ctx *target;
+    u32 pid = p->pid;
+    u32 cpu;
+
+    if (taskc->rt_cpu >= nr_cpus)
+        return -1;
+
+    /* A rebalance may have changed the assignment while we slept. */
+    asn = bpf_map_lookup_elem(&rt_task_assignments, &pid);
+    if (!asn)
+        return -1;
+    cpu = asn->cpu;
+    if (cpu >= nr_cpus || !bpf_cpumask_test_cpu(cpu, p->cpus_ptr))
+        return -1;
+
+    target = find_cpu_ctx(cpu);
+    if (!target || __sync_val_compare_and_swap(&target->rt_cnt, 0, 1))
+        return -1;
+#if RT_ACTIVE_CHECK
+    target->rt_active = 1;
+#endif
+    taskc->rt_cpu = cpu;
+    taskc->cur_cpu = cpu;
+    stat_inc(STAT_DIRECT_RT);
+    scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, task_slice_ns,
+                       SCX_ENQ_CPU_SELECTED | SCX_ENQ_HEAD | SCX_ENQ_PREEMPT);
+    return cpu;
+}
+#endif
+
+#if LOCAL_PARTITIONS
+/* Workqueue repatriation can replace a worker's wake_cpu hint. Try
+ * its last execution CPU when the entire physical core remains idle.
+ * Respect hard affinity and leave assigned foreground CPUs available. */
+static __always_inline bool reuse_worker_cpu(struct task_struct *p, u32 last,
+                                             s32 prev_cpu)
+{
+    if (last == prev_cpu || last >= nr_cpus || p->nr_cpus_allowed <= 1 ||
+        !(p->flags & PF_WQ_WORKER) || !(p->flags & PF_KTHREAD))
+        return false;
+    stat_inc(STAT_WQ_HINT);
+
+    struct cpu_ctx *target = find_cpu_ctx(last);
+    if (!target || target->rt_assigned_cnt || target->rt_cnt ||
+        !bpf_cpumask_test_cpu(last, p->cpus_ptr))
+        return false;
+
+    const struct cpumask *idle = scx_bpf_get_idle_smtmask();
+    bool free = bpf_cpumask_test_cpu(last, idle);
+    scx_bpf_put_idle_cpumask(idle);
+    if (!free || !scx_bpf_test_and_clear_cpu_idle(last))
+        return false;
+    stat_inc(STAT_WQ_REUSE);
+    return true;
+}
+#endif
+
 s32 BPF_STRUCT_OPS(select_cpu, struct task_struct *p, s32 prev_cpu, u64 wake_flags)
 {
     bool is_idle = false;
@@ -2049,6 +2125,12 @@ s32 BPF_STRUCT_OPS(select_cpu, struct task_struct *p, s32 prev_cpu, u64 wake_fla
         scx_bpf_error("task_ctx lookup failed");
         return prev_cpu;
     }
+
+#if PIN_TASKS && !LOCK_HINTING && !DEBUG
+    s32 assigned = try_wake_assigned_rt(p, taskc);
+    if (assigned >= 0)
+        return assigned;
+#endif
 
     struct cgroup *cgrp;
     struct cgrp_ctx *cgc;
@@ -2143,7 +2225,14 @@ s32 BPF_STRUCT_OPS(select_cpu, struct task_struct *p, s32 prev_cpu, u64 wake_fla
 
     // ELSE: This is a Background task
 
-	s32 cpu = scx_bpf_select_cpu_dfl(p, prev_cpu, wake_flags, &is_idle);
+	s32 cpu;
+#if LOCAL_PARTITIONS
+    if (reuse_worker_cpu(p, taskc->last_cpu, prev_cpu)) {
+        cpu = taskc->last_cpu;
+        is_idle = true;
+    } else
+#endif
+        cpu = scx_bpf_select_cpu_dfl(p, prev_cpu, wake_flags, &is_idle);
     
 	if (is_idle) {
     //if (is_idle && p->nr_cpus_allowed != nr_cpus) {
@@ -2185,6 +2274,81 @@ s32 BPF_STRUCT_OPS(select_cpu, struct task_struct *p, s32 prev_cpu, u64 wake_fla
     // // 2. If no idle CPU, fall back to default (locality)
     // return scx_bpf_select_cpu_dfl(p, prev_cpu, wake_flags, &is_idle);
 }
+
+#if LOCAL_PARTITIONS
+#define FALLBACK_PARTS 5
+
+/* DSQ 0 remains the common weighted queue. Only one minimum-weight
+ * cgroup may use the additional queues, while its peers are idle. */
+static u64 partition_cgid;
+static u64 shared_peers;
+
+static __always_inline u64 fallback_id(u32 index)
+{
+    return (u64)(index % FALLBACK_PARTS + 1) << 48;
+}
+
+static __always_inline void leave_partition(struct task_ctx *taskc)
+{
+    if (taskc && taskc->shared_only) {
+        taskc->shared_only = 0;
+        __sync_fetch_and_sub(&shared_peers, 1);
+    }
+}
+
+static __always_inline u64 admission_dsq(struct task_ctx *taskc, u64 cgid,
+                                         u32 weight, u32 cpu, bool local)
+{
+    if (!partition_cgid && weight == 1)
+        __sync_val_compare_and_swap(&partition_cgid, 0, cgid);
+
+    if (cgid != partition_cgid) {
+        if (!taskc->shared_only) {
+            taskc->shared_only = 1;
+            __sync_fetch_and_add(&shared_peers, 1);
+        }
+        return FALLBACK_DSQ;
+    }
+
+    leave_partition(taskc);
+    if (!local || shared_peers || weight != 1)
+        return FALLBACK_DSQ;
+    stat_inc(STAT_PARTITION);
+    return fallback_id(cpu);
+}
+
+static bool dispatch_partition(u32 cpu, struct cpu_ctx *cpuc)
+{
+    /* Advance only on service. Rotate every partition-first turn once
+     * the foreground goes away, or while draining a mixed workload. */
+    u32 round = cpuc->fallback_round;
+    u32 first = round >> 1;
+    if (cpuc->rt_assigned_cnt && !shared_peers)
+        first = (round & 15) ? cpu : round >> 4;
+    int i;
+
+    /* A peer arrival sends new enqueues back to DSQ 0. Drain old
+     * admissions without starving either side of the transition. */
+    bool common_first = round & 1;
+#pragma clang loop unroll(full)
+    for (i = 0; i <= FALLBACK_PARTS; i++) {
+        u64 id = (common_first ? i == 0 : i == FALLBACK_PARTS) ?
+                 FALLBACK_DSQ : fallback_id(first + i - common_first);
+
+        if (!scx_bpf_dsq_nr_queued(id))
+            continue;
+        if (cpu_cls(cpu, 0) == CPU_RT)
+            return false;
+        cnt_inc_pending(cpuc, cpu);
+        if (cpu_cls(cpu, 0) != CPU_RT && scx_bpf_dsq_move_to_local(id)) {
+            cpuc->fallback_round = round + 1;
+            return true;
+        }
+        cnt_dec_pending(cpuc, cpu, 0, 0);
+    }
+    return false;
+}
+#endif
 
 void BPF_STRUCT_OPS(enqueue, struct task_struct *p, u64 enq_flags)
 {
@@ -2343,7 +2507,21 @@ void BPF_STRUCT_OPS(enqueue, struct task_struct *p, u64 enq_flags)
 
                 taskc->fallback_weighted = 1;
                 taskc->fallback_slice_ns = slice;
-                scx_bpf_dsq_insert_vtime(p, FALLBACK_DSQ, slice, tvtime, enq_flags);
+                u64 dsq = FALLBACK_DSQ;
+#if LOCAL_PARTITIONS
+                /* A wake can be handled on a remote waker. Partition only
+                 * a local short-slice requeue under foreground contention.
+                 * Track competing groups even if ineligible themselves. */
+                bool local = cpuc && cpuc->rt_assigned_cnt &&
+                             slice == BK_ACTIVE_SLICE_NS &&
+                             !(enq_flags & SCX_ENQ_WAKEUP) &&
+                             p->nr_cpus_allowed > 1 &&
+                             cgc->nr_runnable <= p->nr_cpus_allowed &&
+                             scx_bpf_task_cpu(p) == cpu &&
+                             bpf_cpumask_test_cpu(cpu, p->cpus_ptr);
+                dsq = admission_dsq(taskc, cgid, cgc->weight, cpu, local);
+#endif
+                scx_bpf_dsq_insert_vtime(p, dsq, slice, tvtime, enq_flags);
 #else
                 stat_inc(STAT_GLOBAL);
                 scx_bpf_dsq_insert(p, FALLBACK_DSQ, SCX_SLICE_DFL,
@@ -2733,6 +2911,9 @@ void BPF_STRUCT_OPS(quiescent, struct task_struct *p, u64 deq_flags)
     {
         struct task_ctx *taskc = bpf_task_storage_get(&task_ctx, p, 0, 0);
         decrement_enq_count( taskc, cgc, cgrp->kn->id );
+#if LOCAL_PARTITIONS
+        leave_partition(taskc);
+#endif
     }
 
     // Remove vtime tracking entry for this task
@@ -3227,6 +3408,10 @@ pick_next_cgroup:
     cpuc->cur_bk_at = now;
     cpuc->cur_bk_cgid = 0;
 
+#if LOCAL_PARTITIONS
+    if (dispatch_partition(cpu, cpuc))
+        return;
+#else
 	if ( scx_bpf_dsq_nr_queued(FALLBACK_DSQ) > 0 )
 	{
 		enum cpu_runcls cls = cpu_cls(cpu, 0);
@@ -3245,6 +3430,8 @@ pick_next_cgroup:
 			cnt_dec_pending(cpuc, cpu, 0, 0);
 		}
 	}
+
+#endif
 
     if ( cls_get_bk() != 0 )
     {
@@ -3417,6 +3604,9 @@ err_destroy_dsq:
 void BPF_STRUCT_OPS(cgroup_exit, struct cgroup *cgrp)
 {
     u64 cgid = cgrp->kn->id;
+#if LOCAL_PARTITIONS
+    __sync_val_compare_and_swap(&partition_cgid, cgid, 0);
+#endif
 
     /*
     * For now, there's no way find and remove the cgv_node if it's on the
@@ -3450,6 +3640,9 @@ void BPF_STRUCT_OPS(cgroup_move, struct task_struct *p,
 
     struct task_ctx *taskc = bpf_task_storage_get(&task_ctx, p, 0, 0);
     if ( !taskc ) return;
+#if LOCAL_PARTITIONS
+    leave_partition(taskc);
+#endif
 
 #if LOCK_HINTING
     taskc->cgrp_rt_class = to_cgc->rt_class;
@@ -3490,6 +3683,14 @@ void BPF_STRUCT_OPS(cgroup_move, struct task_struct *p,
 
 s32 BPF_STRUCT_OPS_SLEEPABLE(init)
 {
+#if LOCAL_PARTITIONS
+    int i;
+    for (i = 0; i < FALLBACK_PARTS; i++) {
+        int ret = scx_bpf_create_dsq(fallback_id(i), -1);
+        if (ret)
+            return ret;
+    }
+#endif
     return scx_bpf_create_dsq(FALLBACK_DSQ, -1);
 }
 
@@ -3513,6 +3714,9 @@ void BPF_STRUCT_OPS(exit_task, struct task_struct *p, struct scx_exit_task_args 
         scx_bpf_error("exit_task: !taskc for pid %d", p->pid);
         return;
     }
+#if LOCAL_PARTITIONS
+    leave_partition(taskc);
+#endif
 
     if (taskc->rt_cpu < nr_cpus)
         release_rt_cpu_assignment(p, taskc);

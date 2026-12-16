@@ -316,6 +316,9 @@ restart:
 			   stats[STAT_PNC_AFFINITY]);
 		printf("BAD      remove:%6llu\n",
 		       acc_stats[STAT_BAD_REMOVAL]);
+		printf("RT       direct:%6llu\n", stats[STAT_DIRECT_RT]);
+		printf("WQ         hint:%6llu  reuse:%6llu\n", stats[STAT_WQ_HINT], stats[STAT_WQ_REUSE]);
+		printf("BK    partition:%6llu\n", stats[STAT_PARTITION]);
 
 #if LOCK_HINTING
 		printf("LOCK HINT drain:%6llu fail:%6llu msg:%6llu conflict:%6llu boost:%6llu dispatch:%6llu\n",
