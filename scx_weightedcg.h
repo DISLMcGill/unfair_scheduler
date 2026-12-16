@@ -68,25 +68,6 @@ enum stat_idx {
 #define CPU_MASK_BITS 96
 #define MASK_WORDS    ((CPU_MASK_BITS + 63) / 64)
 
-struct cgrp_ctx {
-	u32			nr_active;
-	u32			nr_runnable;
-	u32			queued;
-	u32			weight;
-	u32			hweight;
-	u64			child_weight_sum;
-	u64			hweight_gen;
-	s64			cvtime_delta;
-	u64			tvtime_now;
-
-	u8  rt_class;    		// 1=RT, 0=BK
-	u64 enq_count;        	// monotonic, bumps on every enqueue intent
-
-	struct bpf_spin_lock cpuset_lock;
-    __u64 cpuset_mask[MASK_WORDS];
-    __u32 cpuset_init;
-};
-
 struct cgrp_stats {
 	char  name[8];
 

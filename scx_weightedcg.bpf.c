@@ -82,6 +82,34 @@ struct {
     __type(value, struct cpu_ctx);
 } cpu_ctx SEC(".maps");
 
+struct cgv_node {
+    struct bpf_rb_node	rb_node;
+    __u64			cvtime;
+    __u64			cgid;
+};
+
+struct cgrp_ctx {
+	u32			nr_active;
+	u32			nr_runnable;
+	u32			queued;
+	u32			weight;
+	u32			hweight;
+	u64			child_weight_sum;
+	u64			hweight_gen;
+	s64			cvtime_delta;
+	u64			tvtime_now;
+
+	u8  rt_class;    		// 1=RT, 0=BK
+	u64 enq_count;        	// monotonic, bumps on every enqueue intent
+
+	struct bpf_spin_lock cpuset_lock;
+    __u64 cpuset_mask[MASK_WORDS];
+    __u32 cpuset_init;
+
+	/* NULL while the cgroup's node is on a cgv_tree. Freed with the cgroup. */
+	struct cgv_node __kptr *node;
+};
+
 struct {
     __uint(type, BPF_MAP_TYPE_CGRP_STORAGE);
     __uint(map_flags, BPF_F_NO_PREALLOC);
@@ -89,26 +117,10 @@ struct {
     __type(value, struct cgrp_ctx);
 } cgrp_ctx SEC(".maps");
 
-struct cgv_node {
-    struct bpf_rb_node	rb_node;
-    __u64			cvtime;
-    __u64			cgid;
-};
-
 private(CGV_TREE) struct bpf_spin_lock cgv_tree_lock;
 private(CGV_TREE) struct bpf_rb_root cgv_tree_bk __contains(cgv_node, rb_node);
 private(CGV_TREE) struct bpf_rb_root cgv_tree_rt __contains(cgv_node, rb_node);
 
-struct cgv_node_stash {
-    struct cgv_node __kptr *node;
-};
-
-struct {
-    __uint(type, BPF_MAP_TYPE_HASH);
-    __uint(max_entries, 16384);
-    __type(key, __u64);
-    __type(value, struct cgv_node_stash);
-} cgv_node_stash SEC(".maps");
 
 struct task_ctx {
     u64		bypassed_at;    // when the task bypassed the regular scheduling path
@@ -1554,7 +1566,6 @@ static void cgrp_cap_budget(struct cgv_node *cgv_node, struct cgrp_ctx *cgc)
 
 static void cgrp_enqueued(struct cgroup *cgrp, struct cgrp_ctx *cgc)
 {
-    struct cgv_node_stash *stash;
     struct cgv_node *cgv_node;
     u64 cgid = cgrp->kn->id;
 
@@ -1563,16 +1574,10 @@ static void cgrp_enqueued(struct cgroup *cgrp, struct cgrp_ctx *cgc)
     bpf_probe_read_kernel(&cg_name_buf, sizeof(cg_name_buf), cgrp->kn->name);
 #endif
 
-    stash = bpf_map_lookup_elem(&cgv_node_stash, &cgid);
-    if (!stash) {
-        scx_bpf_error("cgv_node lookup failed for cgid %llu", cgid);
-        return;
-    }
-
     /* paired with cmpxchg in try_pick_next_cgroup() */
     if (__sync_val_compare_and_swap(&cgc->queued, 0, 1)) {
 
-        cgv_node = bpf_kptr_xchg(&stash->node, NULL);
+        cgv_node = bpf_kptr_xchg(&cgc->node, NULL);
         if (!cgv_node) {
 #if DEBUG
             log("\tcgrp_enqueued: skip because cgc->queued == 1 for cgid %llu (%s)", cgc->rt_class, cgid, cg_name_buf);
@@ -1584,20 +1589,20 @@ static void cgrp_enqueued(struct cgroup *cgrp, struct cgrp_ctx *cgc)
     else
     {
         /* NULL if the node is already on the rbtree */
-        cgv_node = bpf_kptr_xchg(&stash->node, NULL);
+        cgv_node = bpf_kptr_xchg(&cgc->node, NULL);
     }
 
     if (!cgv_node) 
     {
 #if DEBUG
-        log("\tcgrp_enqueued: cancelled because stash->node is NULL (already on the rbtree) for cgid %llu (%s)", cgc->rt_class, cgid, cg_name_buf);
+        log("\tcgrp_enqueued: cancelled because cgc->node is NULL (already on the rbtree) for cgid %llu (%s)", cgc->rt_class, cgid, cg_name_buf);
 #endif
         stat_inc(STAT_ENQ_RACE);
         return;
     }
 
 #if DEBUG
-    log("\tcgrp_enqueued: confirmed stash->node has been set to NULL for cgid %llu (%s) with cvtime=%llu", cgc->rt_class, cgid, cg_name_buf, cgv_node->cvtime);
+    log("\tcgrp_enqueued: confirmed cgc->node has been set to NULL for cgid %llu (%s) with cvtime=%llu", cgc->rt_class, cgid, cg_name_buf, cgv_node->cvtime);
 
     if (cgc->rt_class)
     {
@@ -2987,33 +2992,28 @@ inline static void try_stash_node( u64 cgid, struct cgrp_ctx *cgc, struct bpf_rb
 {
     if ( NULL == cgc || NULL == cgv_tree || NULL == cgv_node ) return;
 
-    struct cgv_node_stash *stash = bpf_map_lookup_elem(&cgv_node_stash, &cgid);
+    __sync_val_compare_and_swap( &cgc->queued, 1, 0 );
 
-    if ( stash )
+    cgv_node = bpf_kptr_xchg(&cgc->node, cgv_node);
+    log("\tdispatch: STASHING node for cgid %llu on cpu %d", cgc->rt_class, cgid, cpu );
+
+    u64 enq_count =__sync_fetch_and_add( &cgc->enq_count, 0 );
+    u32 qsz  = scx_bpf_dsq_nr_queued( cgid );
+
+    if ( ( enq_count > 0 || qsz > 0 ) && 0 == __sync_val_compare_and_swap( &cgc->queued, 0, 1 ) ) // Race condition with enqueue, we must undo the stash!
     {
-        __sync_val_compare_and_swap( &cgc->queued, 1, 0 );
+        log("\tdispatch: RACE-CONDITION with enqueue, undoing STASH cgid %llu on cpu %d (qsz=%u)", cgc->rt_class, cgid, cpu, qsz);
 
-        cgv_node = bpf_kptr_xchg(&stash->node, cgv_node);
-        log("\tdispatch: STASHING node for cgid %llu on cpu %d", cgc->rt_class, cgid, cpu );
-
-        u64 enq_count =__sync_fetch_and_add( &cgc->enq_count, 0 );
-        u32 qsz  = scx_bpf_dsq_nr_queued( cgid );
-
-        if ( ( enq_count > 0 || qsz > 0 ) && 0 == __sync_val_compare_and_swap( &cgc->queued, 0, 1 ) ) // Race condition with enqueue, we must undo the stash!
+        struct cgv_node *back = bpf_kptr_xchg(&cgc->node, NULL);
+        if ( back )
         {
-            log("\tdispatch: RACE-CONDITION with enqueue, undoing STASH cgid %llu on cpu %d (qsz=%u)", cgc->rt_class, cgid, cpu, qsz);
+            bpf_spin_lock( &cgv_tree_lock );
+            
+            cgrp_cap_budget( back, cgc );
 
-            struct cgv_node *back = bpf_kptr_xchg(&stash->node, NULL);
-            if ( back )
-            {
-                bpf_spin_lock( &cgv_tree_lock );
-                
-                cgrp_cap_budget( back, cgc );
+            bpf_rbtree_add( cgv_tree, &back->rb_node, cgv_node_less );
 
-                bpf_rbtree_add( cgv_tree, &back->rb_node, cgv_node_less );
-
-                bpf_spin_unlock( &cgv_tree_lock );
-            }
+            bpf_spin_unlock( &cgv_tree_lock );
         }
     }
 
@@ -3558,7 +3558,6 @@ int BPF_STRUCT_OPS_SLEEPABLE(cgroup_init, struct cgroup *cgrp,
 {
     struct cgrp_ctx *cgc;
     struct cgv_node *cgv_node;
-    struct cgv_node_stash empty_stash = {}, *stash;
     u64 cgid = cgrp->kn->id;
     int ret;
 
@@ -3584,26 +3583,10 @@ int BPF_STRUCT_OPS_SLEEPABLE(cgroup_init, struct cgroup *cgrp,
 
     cpuset_ensure_entry( cgid );
 
-    ret = bpf_map_update_elem(&cgv_node_stash, &cgid, &empty_stash,
-                BPF_NOEXIST);
-    if (ret) {
-        if (ret != -ENOMEM)
-            scx_bpf_error("unexpected stash creation error (%d)",
-                    ret);
-        goto err_destroy_dsq;
-    }
-
-    stash = bpf_map_lookup_elem(&cgv_node_stash, &cgid);
-    if (!stash) {
-        scx_bpf_error("unexpected cgv_node stash lookup failure");
-        ret = -ENOENT;
-        goto err_destroy_dsq;
-    }
-
     cgv_node = bpf_obj_new(struct cgv_node);
     if (!cgv_node) {
         ret = -ENOMEM;
-        goto err_del_cgv_node;
+        goto err_destroy_dsq;
     }
 
     cgv_node->cgid = cgid;
@@ -3611,7 +3594,7 @@ int BPF_STRUCT_OPS_SLEEPABLE(cgroup_init, struct cgroup *cgrp,
 
     log("\tcgroup_init: setting the stash to NON-NULL for cgroup %llu (weight=%llu)!!!", cgc->rt_class, cgid, args->weight);
 
-    cgv_node = bpf_kptr_xchg(&stash->node, cgv_node);
+    cgv_node = bpf_kptr_xchg(&cgc->node, cgv_node);
     if (cgv_node) {
         scx_bpf_error("unexpected !NULL cgv_node stash");
         ret = -EBUSY;
@@ -3622,8 +3605,6 @@ int BPF_STRUCT_OPS_SLEEPABLE(cgroup_init, struct cgroup *cgrp,
 
 err_drop:
     bpf_obj_drop(cgv_node);
-err_del_cgv_node:
-    bpf_map_delete_elem(&cgv_node_stash, &cgid);
 err_destroy_dsq:
     scx_bpf_destroy_dsq(cgid);
     return ret;
@@ -3639,9 +3620,8 @@ void BPF_STRUCT_OPS(cgroup_exit, struct cgroup *cgrp)
     /*
     * For now, there's no way find and remove the cgv_node if it's on the
     * cgv_tree. Let's drain them in the dispatch path as they get popped
-    * off the front of the tree.
+    * off the front of the tree. A stashed node is freed with cgrp_ctx.
     */
-    bpf_map_delete_elem(&cgv_node_stash, &cgid);
     scx_bpf_destroy_dsq(cgid);
 }
 
