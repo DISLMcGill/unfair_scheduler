@@ -15,6 +15,7 @@ const volatile u32 nr_cpus;	/* !0 for veristat, set during init */
 const volatile u64 cgrp_slice_ns;
 const volatile u64 task_slice_ns;
 const volatile s32 cpu_numa_node[MAX_CPUS];
+const volatile u32 loader_tgid;	/* the loader process, time-sensitive */
 
 /*
  * scx_bpf_dsq_move_to_local() gained @enq_flags in Linux 7.1 as the new kfunc
@@ -791,6 +792,18 @@ static __always_inline bool is_cgroup_rt(struct cgroup *cgrp)
     bpf_probe_read_kernel_str(par, sizeof(par), pptr);
 
     return str_contains_rt_cgroup_name(par);
+}
+
+/*
+ * The loader is RT too: it must keep printing statistics while RT tasks
+ * saturate the CPUs.
+ */
+static __always_inline u8 task_base_rt_class(const struct task_struct *p,
+                                             u8 cgrp_rt_class)
+{
+    if (cgrp_rt_class)
+        return 1;
+    return loader_tgid && (u32)p->tgid == loader_tgid;
 }
 
 // CGROUP STAT UTILS START
@@ -2170,7 +2183,7 @@ s32 BPF_STRUCT_OPS(select_cpu, struct task_struct *p, s32 prev_cpu, u64 wake_fla
 #if LOCK_HINTING
     u8 rt_class = taskc->rt_class;
 #else
-    u8 rt_class = cgc && cgc->rt_class;
+    u8 rt_class = task_base_rt_class(p, cgc && cgc->rt_class);
 #endif
 
     // IF this is the RT class
@@ -2409,7 +2422,7 @@ void BPF_STRUCT_OPS(enqueue, struct task_struct *p, u64 enq_flags)
 #if LOCK_HINTING
     u8 rt_class = taskc->rt_class;
 #else
-    u8 rt_class = cgc->rt_class;
+    u8 rt_class = task_base_rt_class(p, cgc->rt_class);
 #endif
 
     if (rt_class)
@@ -2738,7 +2751,7 @@ void BPF_STRUCT_OPS(running, struct task_struct *p)
 #if LOCK_HINTING
     u8 rt_class = taskc ? taskc->rt_class : 0;
 #else
-    u8 rt_class = cgc && cgc->rt_class;
+    u8 rt_class = task_base_rt_class(p, cgc && cgc->rt_class);
 #endif
 
     if (taskc) {
@@ -2826,7 +2839,7 @@ void BPF_STRUCT_OPS(stopping, struct task_struct *p, bool runnable)
 #if LOCK_HINTING
     rt_class = taskc->rt_class;
 #else
-    rt_class = cgc && cgc->rt_class;
+    rt_class = task_base_rt_class(p, cgc && cgc->rt_class);
 #endif
 
     u64 charged_slice = task_slice_ns;
@@ -3548,8 +3561,8 @@ s32 BPF_STRUCT_OPS(init_task, struct task_struct *p,
         return -ENOENT;
 
 #if LOCK_HINTING
-    taskc->cgrp_rt_class = cgc->rt_class;
-    taskc->rt_class = cgc->rt_class;
+    taskc->cgrp_rt_class = task_base_rt_class(p, cgc->rt_class);
+    taskc->rt_class = taskc->cgrp_rt_class;
 #endif
 
     #if DEBUG
@@ -3560,7 +3573,7 @@ s32 BPF_STRUCT_OPS(init_task, struct task_struct *p,
             (u32)cgc->rt_class);
     #endif /* DEBUG */
 
-    if (cgc->rt_class)
+    if (task_base_rt_class(p, cgc->rt_class))
     {
         taskc->rt_cpu = assign_rt_cpu(p, args->cgroup, taskc, true);
         log("\tinit_task: RT task %d allocated to CPU %u", 1, p->pid, taskc->rt_cpu);
@@ -3659,7 +3672,7 @@ void BPF_STRUCT_OPS(cgroup_move, struct task_struct *p,
     if (!from_cgc || !to_cgc)
         return;
 
-    was_rt = from_cgc->rt_class;
+    was_rt = task_base_rt_class(p, from_cgc->rt_class);
 
     delta = time_delta(p->scx.dsq_vtime, from_cgc->tvtime_now);
     p->scx.dsq_vtime = to_cgc->tvtime_now + delta;
@@ -3671,13 +3684,13 @@ void BPF_STRUCT_OPS(cgroup_move, struct task_struct *p,
 #endif
 
 #if LOCK_HINTING
-    taskc->cgrp_rt_class = to_cgc->rt_class;
+    taskc->cgrp_rt_class = task_base_rt_class(p, to_cgc->rt_class);
     if (!taskc->pi_waiter_cnt)
-        taskc->rt_class = to_cgc->rt_class;
+        taskc->rt_class = taskc->cgrp_rt_class;
     taskc->current_cgid = to->kn->id;
 #endif
 
-    if (to_cgc->rt_class)
+    if (task_base_rt_class(p, to_cgc->rt_class))
     {
         taskc->rt_cpu = assign_rt_cpu(p, to, taskc, true);
         log("\tcgroup_move: RT task %d allocated to CPU %u", 2, p->pid, taskc->rt_cpu);
@@ -3769,7 +3782,7 @@ void BPF_STRUCT_OPS(exit_task, struct task_struct *p, struct scx_exit_task_args 
 
         cgid = cgrp->kn->id;
         if (cgc)
-            rt_class = cgc->rt_class;
+            rt_class = task_base_rt_class(p, cgc->rt_class);
         bpf_cgroup_release(cgrp);
     }
 #endif

@@ -249,6 +249,7 @@ restart:
 	skel->rodata->nr_cpus = libbpf_num_possible_cpus();
 	assert(skel->rodata->nr_cpus > 0);
 	assert(skel->rodata->nr_cpus <= MAX_CPUS);
+	skel->rodata->loader_tgid = getpid();
 	init_cpu_numa_nodes(skel);
 
 	skel->rodata->cgrp_slice_ns = __COMPAT_ENUM_OR_ZERO("scx_public_consts", "SCX_SLICE_DFL");
