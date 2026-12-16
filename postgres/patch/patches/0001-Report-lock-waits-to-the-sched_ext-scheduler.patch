@@ -1,0 +1,769 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Unfair Scheduler <unfair-scheduler@localhost>
+Date: Fri, 17 Jul 2026 14:45:16 +0200
+Subject: [PATCH] Report lock waits to the sched_ext scheduler
+
+This patch makes PostgreSQL backends report spin delays and relation
+locks to the sched_ext scheduler through the BPF user ring buffer
+pinned at /sys/fs/bpf/postgres_rb. When a high-priority backend waits
+for a lock held by a low-priority one, the scheduler can then boost
+the holder:
+
+- Spin delays: start and end of each sleep in perform_spin_delay(),
+  with the holder's PID for spinlocks taken with SpinLockAcquire().
+- Relation locks: acquire, release, and start and end of a wait in
+  ProcSleep(), with the PID of a conflicting holder.
+
+---
+ src/backend/storage/buffer/bufmgr.c     |   4 +-
+ src/backend/storage/lmgr/lock.c         |  15 +++
+ src/backend/storage/lmgr/lwlock.c       |   2 +-
+ src/backend/storage/lmgr/proc.c         |  55 +++++++++
+ src/backend/storage/lmgr/s_lock.c       |  72 +++++++++++-
+ src/backend/utils/activity/wait_event.c | 147 ++++++++++++++++++++++++
+ src/include/storage/proc.h              |   7 ++
+ src/include/storage/s_lock.h            |  10 +-
+ src/include/storage/spin.h              |  14 +++
+ src/include/utils/wait_event.h          | 122 ++++++++++++++++++++
+ 10 files changed, 442 insertions(+), 6 deletions(-)
+
+diff --git a/src/backend/storage/buffer/bufmgr.c b/src/backend/storage/buffer/bufmgr.c
+index 7daf1bed..46b89643 100644
+--- a/src/backend/storage/buffer/bufmgr.c
++++ b/src/backend/storage/buffer/bufmgr.c
+@@ -5815,7 +5815,7 @@ LockBufHdr(BufferDesc *desc)
+ 		/* if it wasn't set before we're OK */
+ 		if (!(old_buf_state & BM_LOCKED))
+ 			break;
+-		perform_spin_delay(&delayStatus);
++		perform_spin_delay(&delayStatus, desc, 4);
+ 	}
+ 	finish_spin_delay(&delayStatus);
+ 	return old_buf_state | BM_LOCKED;
+@@ -5840,7 +5840,7 @@ WaitBufHdrUnlocked(BufferDesc *buf)
+ 
+ 	while (buf_state & BM_LOCKED)
+ 	{
+-		perform_spin_delay(&delayStatus);
++		perform_spin_delay(&delayStatus, buf, 3);
+ 		buf_state = pg_atomic_read_u32(&buf->state);
+ 	}
+ 
+diff --git a/src/backend/storage/lmgr/lock.c b/src/backend/storage/lmgr/lock.c
+index e5e7ab55..bed40533 100644
+--- a/src/backend/storage/lmgr/lock.c
++++ b/src/backend/storage/lmgr/lock.c
+@@ -47,6 +47,7 @@
+ #include "utils/memutils.h"
+ #include "utils/ps_status.h"
+ #include "utils/resowner.h"
++#include "utils/wait_event.h"
+ 
+ 
+ /* This configuration variable is used to set the lock table size */
+@@ -955,6 +956,7 @@ LockAcquireExtended(const LOCKTAG *locktag,
+ 			locallock->lock = NULL;
+ 			locallock->proclock = NULL;
+ 			GrantLockLocal(locallock, owner);
++			postgres_bpf_record_relation_acquire(locktag, lockmode);
+ 			return LOCKACQUIRE_OK;
+ 		}
+ 	}
+@@ -1166,6 +1168,8 @@ LockAcquireExtended(const LOCKTAG *locktag,
+ 							   locktag->locktag_field2);
+ 	}
+ 
++	postgres_bpf_record_relation_acquire(locktag, lockmode);
++
+ 	return LOCKACQUIRE_OK;
+ }
+ 
+@@ -2080,6 +2084,7 @@ LockRelease(const LOCKTAG *locktag, LOCKMODE lockmode, bool sessionLock)
+ 		LWLockRelease(&MyProc->fpInfoLock);
+ 		if (released)
+ 		{
++			postgres_bpf_record_relation_release(locktag, lockmode);
+ 			RemoveLocalLock(locallock);
+ 			return true;
+ 		}
+@@ -2153,6 +2158,8 @@ LockRelease(const LOCKTAG *locktag, LOCKMODE lockmode, bool sessionLock)
+ 
+ 	LWLockRelease(partitionLock);
+ 
++	postgres_bpf_record_relation_release(locktag, lockmode);
++
+ 	RemoveLocalLock(locallock);
+ 	return true;
+ }
+@@ -2297,6 +2304,8 @@ LockReleaseAll(LOCKMETHODID lockmethodid, bool allLocks)
+ 			relid = locallock->tag.lock.locktag_field2;
+ 			if (FastPathUnGrantRelationLock(relid, lockmode))
+ 			{
++				postgres_bpf_record_relation_release(&locallock->tag.lock,
++													 lockmode);
+ 				RemoveLocalLock(locallock);
+ 				continue;
+ 			}
+@@ -2411,8 +2420,11 @@ LockReleaseAll(LOCKMETHODID lockmethodid, bool allLocks)
+ 			for (i = 1; i <= numLockModes; i++)
+ 			{
+ 				if (proclock->releaseMask & LOCKBIT_ON(i))
++				{
+ 					wakeupNeeded |= UnGrantLock(lock, i, proclock,
+ 												lockMethodTable);
++					postgres_bpf_record_relation_release(&lock->tag, i);
++				}
+ 			}
+ 			Assert((lock->nRequested >= 0) && (lock->nGranted >= 0));
+ 			Assert(lock->nGranted <= lock->nRequested);
+@@ -3177,6 +3189,9 @@ LockRefindAndRelease(LockMethod lockMethodTable, PGPROC *proc,
+ 
+ 	LWLockRelease(partitionLock);
+ 
++	if (proc == MyProc)
++		postgres_bpf_record_relation_release(locktag, lockmode);
++
+ 	/*
+ 	 * Decrement strong lock count.  This logic is needed only for 2PC.
+ 	 */
+diff --git a/src/backend/storage/lmgr/lwlock.c b/src/backend/storage/lmgr/lwlock.c
+index ba664df7..ad35e414 100644
+--- a/src/backend/storage/lmgr/lwlock.c
++++ b/src/backend/storage/lmgr/lwlock.c
+@@ -879,7 +879,7 @@ LWLockWaitListLock(LWLock *lock)
+ 
+ 			while (old_state & LW_FLAG_LOCKED)
+ 			{
+-				perform_spin_delay(&delayStatus);
++				perform_spin_delay(&delayStatus, lock, 2);
+ 				old_state = pg_atomic_read_u32(&lock->state);
+ 			}
+ #ifdef LWLOCK_STATS
+diff --git a/src/backend/storage/lmgr/proc.c b/src/backend/storage/lmgr/proc.c
+index b50e2eff..82da3fa9 100644
+--- a/src/backend/storage/lmgr/proc.c
++++ b/src/backend/storage/lmgr/proc.c
+@@ -52,6 +52,7 @@
+ #include "storage/standby.h"
+ #include "utils/timeout.h"
+ #include "utils/timestamp.h"
++#include "utils/wait_event.h"
+ 
+ /* GUC variables */
+ int			DeadlockTimeout = 1000;
+@@ -82,6 +83,9 @@ PGPROC	   *PreparedXactProcs = NULL;
+ /* If we are waiting for a lock, this points to the associated LOCALLOCK */
+ static LOCALLOCK *lockAwaited = NULL;
+ 
++static int32 GetRelationLockOwnerPid(LOCK *lock, LOCKMODE lockmode,
++									 LockMethod lockMethodTable);
++
+ static DeadLockState deadlock_state = DS_NOT_YET_CHECKED;
+ 
+ /* Is a deadlock check pending? */
+@@ -405,6 +409,13 @@ InitProcess(void)
+ 	MyProc->waitLock = NULL;
+ 	MyProc->waitProcLock = NULL;
+ 	pg_atomic_write_u64(&MyProc->waitStart, 0);
++
++#ifdef ENABLE_SPINLOCK_OWNER_TRACKING
++	pg_atomic_write_u32(&MyProc->heldSpinDepth, 0);
++	for (int i = 0; i < SPIN_CTX_MAX; i++)
++		pg_atomic_write_u64(&MyProc->heldSpinCtx[i], 0);
++#endif
++
+ #ifdef USE_ASSERT_CHECKING
+ 	{
+ 		int			i;
+@@ -723,6 +734,37 @@ IsWaitingForLock(void)
+ 	return true;
+ }
+ 
++static int32
++GetRelationLockOwnerPid(LOCK *lock, LOCKMODE lockmode,
++						LockMethod lockMethodTable)
++{
++	LOCKMASK	conflictMask = lockMethodTable->conflictTab[lockmode];
++	dlist_iter	proclock_iter;
++	PGPROC	   *leader = MyProc->lockGroupLeader;
++
++	if (LOCK_LOCKTAG(*lock) != LOCKTAG_RELATION)
++		return 0;
++
++	dlist_foreach(proclock_iter, &lock->procLocks)
++	{
++		PROCLOCK   *otherproclock =
++			dlist_container(PROCLOCK, lockLink, proclock_iter.cur);
++		PGPROC	   *otherproc = otherproclock->tag.myProc;
++
++		if (otherproc == MyProc)
++			continue;
++
++		if (leader != NULL && otherproclock->groupLeader == leader)
++			continue;
++
++		if ((otherproclock->holdMask & conflictMask) != 0 &&
++			otherproc->pid != 0)
++			return otherproc->pid;
++	}
++
++	return 0;
++}
++
+ /*
+  * Cancel any pending wait for lock, when aborting a transaction, and revert
+  * any strong lock count acquisition for a lock being acquired.
+@@ -736,6 +778,8 @@ LockErrorCleanup(void)
+ {
+ 	LWLock	   *partitionLock;
+ 	DisableTimeoutParams timeouts[2];
++	LOCKTAG		wait_locktag;
++	LOCKMODE	wait_lockmode;
+ 
+ 	HOLD_INTERRUPTS();
+ 
+@@ -783,9 +827,13 @@ LockErrorCleanup(void)
+ 			GrantAwaitedLock();
+ 	}
+ 
++	wait_locktag = lockAwaited->tag.lock;
++	wait_lockmode = lockAwaited->tag.mode;
++
+ 	lockAwaited = NULL;
+ 
+ 	LWLockRelease(partitionLock);
++	postgres_bpf_record_relation_wait_end(&wait_locktag, wait_lockmode);
+ 
+ 	RESUME_INTERRUPTS();
+ }
+@@ -1084,6 +1132,7 @@ ProcSleep(LOCALLOCK *locallock, LockMethod lockMethodTable, bool dontWait)
+ 	bool		logged_recovery_conflict = false;
+ 	ProcWaitStatus myWaitStatus;
+ 	PGPROC	   *leader = MyProc->lockGroupLeader;
++	int32		relation_lock_owner_pid = 0;
+ 
+ 	/*
+ 	 * If group locking is in use, locks held by members of my locking group
+@@ -1217,6 +1266,8 @@ ProcSleep(LOCALLOCK *locallock, LockMethod lockMethodTable, bool dontWait)
+ 
+ 	/* mark that we are waiting for a lock */
+ 	lockAwaited = locallock;
++	relation_lock_owner_pid = GetRelationLockOwnerPid(lock, lockmode,
++													  lockMethodTable);
+ 
+ 	/*
+ 	 * Release the lock table's partition lock.
+@@ -1227,6 +1278,8 @@ ProcSleep(LOCALLOCK *locallock, LockMethod lockMethodTable, bool dontWait)
+ 	 * LockErrorCleanup will clean up if cancel/die happens.
+ 	 */
+ 	LWLockRelease(partitionLock);
++	postgres_bpf_record_relation_wait_start(&locallock->tag.lock, lockmode,
++											relation_lock_owner_pid);
+ 
+ 	/*
+ 	 * Also, now that we will successfully clean up after an ereport, it's
+@@ -1641,6 +1694,8 @@ ProcSleep(LOCALLOCK *locallock, LockMethod lockMethodTable, bool dontWait)
+ 							standbyWaitStart, GetCurrentTimestamp(),
+ 							NULL, false);
+ 
++	postgres_bpf_record_relation_wait_end(&locallock->tag.lock, lockmode);
++
+ 	/*
+ 	 * Re-acquire the lock table's partition lock.  We have to do this to hold
+ 	 * off cancel/die interrupts before we can mess with lockAwaited (else we
+diff --git a/src/backend/storage/lmgr/s_lock.c b/src/backend/storage/lmgr/s_lock.c
+index 9b389d99..08443e6b 100644
+--- a/src/backend/storage/lmgr/s_lock.c
++++ b/src/backend/storage/lmgr/s_lock.c
+@@ -104,7 +104,7 @@ s_lock(volatile slock_t *lock, const char *file, int line, const char *func)
+ 
+ 	while (TAS_SPIN(lock))
+ 	{
+-		perform_spin_delay(&delayStatus);
++		perform_spin_delay(&delayStatus, lock, 1);
+ 	}
+ 
+ 	finish_spin_delay(&delayStatus);
+@@ -125,11 +125,78 @@ s_unlock(volatile slock_t *lock)
+ }
+ #endif
+ 
++/*
++ * Track the spinlocks the current process holds in MyProc->heldSpinCtx, so
++ * that a waiting backend can report the owner of the spinlock it waits for
++ * (see lookup_spinlock_owner_pid()).
++ */
++void
++pg_spinlock_owner_on_acquire(volatile void *ctx)
++{
++#ifdef ENABLE_SPINLOCK_OWNER_TRACKING
++	uint32		d;
++
++	if (MyProc == NULL)
++		return;
++
++	d = pg_atomic_read_u32(&MyProc->heldSpinDepth);
++	if (d >= SPIN_CTX_MAX)
++		return;
++
++	pg_atomic_write_u64(&MyProc->heldSpinCtx[d], (uint64) (uintptr_t) ctx);
++	pg_write_barrier();
++	pg_atomic_write_u32(&MyProc->heldSpinDepth, d + 1);
++#endif
++}
++
++void
++pg_spinlock_owner_on_release(volatile void *ctx)
++{
++#ifdef ENABLE_SPINLOCK_OWNER_TRACKING
++	uint64		want = (uint64) (uintptr_t) ctx;
++	uint32		d;
++	uint32		top;
++	uint64		topv;
++
++	if (MyProc == NULL)
++		return;
++
++	d = pg_atomic_read_u32(&MyProc->heldSpinDepth);
++	if (d == 0)
++		return;
++
++	top = d - 1;
++	topv = pg_atomic_read_u64(&MyProc->heldSpinCtx[top]);
++
++	/* Fast path: stack top matches */
++	if (topv == want)
++	{
++		pg_write_barrier();
++		pg_atomic_write_u32(&MyProc->heldSpinDepth, top);
++		return;
++	}
++
++	/* Slow path: search for ctx and remove by swapping with top */
++	for (uint32 i = 0; i < top; i++)
++	{
++		if (pg_atomic_read_u64(&MyProc->heldSpinCtx[i]) == want)
++		{
++			pg_atomic_write_u64(&MyProc->heldSpinCtx[i], topv);
++			pg_write_barrier();
++			pg_atomic_write_u32(&MyProc->heldSpinDepth, top);
++			return;
++		}
++	}
++
++	/* Not found: ignore */
++#endif
++}
++
+ /*
+  * Wait while spinning on a contended spinlock.
+  */
+ void
+-perform_spin_delay(SpinDelayStatus *status)
++perform_spin_delay(SpinDelayStatus *status, volatile void *lock, uint8_t type)
+ {
+ 	/* CPU-specific delay each time through the loop */
+ 	SPIN_DELAY();
+@@ -151,6 +218,7 @@ perform_spin_delay(SpinDelayStatus *status)
+ 		 * We might want to report something more granular at some point, but
+ 		 * this is better than nothing.
+ 		 */
++		postgres_bpf_record_wait_start(WAIT_EVENT_SPIN_DELAY, lock, type);
+ 		pgstat_report_wait_start(WAIT_EVENT_SPIN_DELAY);
+ 		pg_usleep(status->cur_delay);
+ 		pgstat_report_wait_end();
+diff --git a/src/backend/utils/activity/wait_event.c b/src/backend/utils/activity/wait_event.c
+index 4dfcc489..31ce803b 100644
+--- a/src/backend/utils/activity/wait_event.c
++++ b/src/backend/utils/activity/wait_event.c
+@@ -22,6 +22,10 @@
+  */
+ #include "postgres.h"
+ 
++#include <unistd.h>
++#include <bpf/bpf.h>
++#include <bpf/libbpf.h>
++
+ #include "port/pg_bitutils.h"
+ #include "storage/lmgr.h"		/* for GetLockNameFromTagType */
+ #include "storage/lwlock.h"		/* for GetLWLockIdentifier */
+@@ -43,6 +47,149 @@ uint32	   *my_wait_event_info = &local_my_wait_event_info;
+ #define WAIT_EVENT_CLASS_MASK	0xFF000000
+ #define WAIT_EVENT_ID_MASK		0x0000FFFF
+ 
++/* Event reported to the scheduler through the user ring buffer postgres_rb */
++struct pg_wait_event
++{
++	uint64_t	lock;
++	int32_t		pid;
++	int32_t		owner_pid;
++	uint32_t	event_info;
++	uint8_t		is_start;
++	uint8_t		is_acquire_event;
++	uint8_t		type;
++	uint8_t		_pad;
++};
++
++#define POSTGRES_RB_PATH "/sys/fs/bpf/postgres_rb"
++
++struct user_ring_buffer *pg_rb_manager = NULL;
++
++#ifdef ENABLE_SPINLOCK_OWNER_TRACKING
++
++static bool init_attempted = false;
++
++/* Return the PID of the process holding the spinlock ctx, or 0 */
++static inline int
++lookup_spinlock_owner_pid(volatile void *ctx)
++{
++	uint64		want = (uint64) (uintptr_t) ctx;
++
++	if (ProcGlobal == NULL)
++		return 0;
++
++	for (uint32 pno = 0; pno < ProcGlobal->allProcCount; pno++)
++	{
++		PGPROC	   *proc = GetPGProcByNumber(pno);
++		int			pid = proc->pid;
++		uint32		d;
++
++		if (pid == 0)
++			continue;
++
++		d = pg_atomic_read_u32(&proc->heldSpinDepth);
++		if (d > SPIN_CTX_MAX)
++			d = SPIN_CTX_MAX;
++
++		for (uint32 i = 0; i < d; i++)
++		{
++			if (pg_atomic_read_u64(&proc->heldSpinCtx[i]) == want)
++				return pid;
++		}
++	}
++	return 0;
++}
++
++/* Open the ring buffer pinned by the scheduler. Tried once per process. */
++void
++init_bpf_ringbuf(void)
++{
++	struct bpf_map_info info = {};
++	__u32		len = sizeof(info);
++	int			fd;
++
++	if (init_attempted)
++		return;
++	init_attempted = true;
++
++	if (pg_rb_manager)
++		return;
++
++	elog(LOG, "BPF: PID %d is initializing the ring buffer.", MyProcPid);
++
++	fd = bpf_obj_get(POSTGRES_RB_PATH);
++	if (fd < 0)
++	{
++		elog(WARNING, "BPF OBJ GET FAILED! Path: " POSTGRES_RB_PATH ". Error: %m");
++		return;
++	}
++
++	if (!bpf_obj_get_info_by_fd(fd, &info, &len))
++		elog(LOG, "postgres_rb map id=%u type=%u max_entries=%u",
++			 info.id, info.type, info.max_entries);
++	else
++		elog(LOG, "bpf_obj_get_info_by_fd failed: %m");
++
++	pg_rb_manager = user_ring_buffer__new(fd, NULL);
++	if (!pg_rb_manager)
++		elog(WARNING, "libbpf user_ring_buffer__new failed! Error: %m");
++	else
++		elog(LOG, "BPF Ringbuf successfully initialized!");
++
++	close(fd);
++}
++
++void
++postgres_bpf_record_wait_with_owner(uint32_t wait_event_info, uint64_t lock,
++									int is_start, int is_acquire_event,
++									uint8_t type, int32_t owner_pid)
++{
++	struct pg_wait_event *sample;
++
++	if (wait_event_info != WAIT_EVENT_SPIN_DELAY &&
++		wait_event_info != (PG_WAIT_LOCK | LOCKTAG_RELATION))
++		return;
++
++	if (unlikely(!pg_rb_manager))
++		return;
++
++	sample = user_ring_buffer__reserve(pg_rb_manager, sizeof(*sample));
++	if (!sample)
++	{
++		elog(WARNING, "libbpf user_ring_buffer__reserve failed! Error: %m");
++		return;
++	}
++
++	sample->pid = MyProcPid;
++	sample->event_info = wait_event_info;
++	sample->is_start = is_start;
++	sample->owner_pid = owner_pid;
++	sample->is_acquire_event = is_acquire_event;
++	sample->type = type;
++	sample->lock = lock;
++
++	user_ring_buffer__submit(pg_rb_manager, sample);
++}
++
++void
++postgres_bpf_record_wait(uint32_t wait_event_info, volatile void *lock,
++						 int is_start, int is_acquire_event, uint8_t type)
++{
++	int32_t		owner_pid = 0;
++
++	if (wait_event_info != WAIT_EVENT_SPIN_DELAY)
++		return;
++
++	if (is_start && !is_acquire_event)
++		owner_pid = lookup_spinlock_owner_pid(lock);
++
++	postgres_bpf_record_wait_with_owner(wait_event_info,
++										(uint64_t) (uintptr_t) lock,
++										is_start, is_acquire_event, type,
++										owner_pid);
++}
++
++#endif							/* ENABLE_SPINLOCK_OWNER_TRACKING */
++
+ /*
+  * Hash tables for storing custom wait event ids and their names in
+  * shared memory.
+diff --git a/src/include/storage/proc.h b/src/include/storage/proc.h
+index 2af6a355..09f121f6 100644
+--- a/src/include/storage/proc.h
++++ b/src/include/storage/proc.h
+@@ -306,6 +306,13 @@ struct PGPROC
+ 	PGPROC	   *lockGroupLeader;	/* lock group leader, if I'm a member */
+ 	dlist_head	lockGroupMembers;	/* list of members, if I'm a leader */
+ 	dlist_node	lockGroupLink;	/* my member link, if I'm a member */
++
++#ifdef ENABLE_SPINLOCK_OWNER_TRACKING
++#define SPIN_CTX_MAX 1000
++	/* spinlocks held, see pg_spinlock_owner_on_acquire() */
++	pg_atomic_uint32 heldSpinDepth;
++	pg_atomic_uint64 heldSpinCtx[SPIN_CTX_MAX];
++#endif
+ };
+ 
+ /* NOTE: "typedef struct PGPROC PGPROC" appears in storage/lock.h. */
+diff --git a/src/include/storage/s_lock.h b/src/include/storage/s_lock.h
+index 29ac6cdc..319d14af 100644
+--- a/src/include/storage/s_lock.h
++++ b/src/include/storage/s_lock.h
+@@ -840,8 +840,16 @@ init_spin_delay(SpinDelayStatus *status,
+ 	status->func = func;
+ }
+ 
++extern void pg_spinlock_owner_on_acquire(volatile void *lock);
++extern void pg_spinlock_owner_on_release(volatile void *lock);
++
+ #define init_local_spin_delay(status) init_spin_delay(status, __FILE__, __LINE__, __func__)
+-extern void perform_spin_delay(SpinDelayStatus *status);
++
++/*
++ * type identifies the caller in the reported wait events: 1 s_lock(),
++ * 2 LWLockWaitListLock(), 3 WaitBufHdrUnlocked(), 4 LockBufHdr().
++ */
++extern void perform_spin_delay(SpinDelayStatus *status, volatile void *lock, uint8_t type);
+ extern void finish_spin_delay(SpinDelayStatus *status);
+ 
+ #endif	 /* S_LOCK_H */
+diff --git a/src/include/storage/spin.h b/src/include/storage/spin.h
+index c0679c59..af3484f7 100644
+--- a/src/include/storage/spin.h
++++ b/src/include/storage/spin.h
+@@ -59,9 +59,23 @@
+ 
+ #define SpinLockInit(lock)	S_INIT_LOCK(lock)
+ 
++#ifdef ENABLE_SPINLOCK_OWNER_TRACKING
++#define SpinLockAcquire(lock) \
++	do { \
++		S_LOCK(lock); \
++		pg_spinlock_owner_on_acquire(lock); \
++	} while (0)
++
++#define SpinLockRelease(lock) \
++	do { \
++		S_UNLOCK(lock); \
++		pg_spinlock_owner_on_release(lock); \
++	} while (0)
++#else
+ #define SpinLockAcquire(lock) S_LOCK(lock)
+ 
+ #define SpinLockRelease(lock) S_UNLOCK(lock)
++#endif
+ 
+ #define SpinLockFree(lock)	S_LOCK_FREE(lock)
+ 
+diff --git a/src/include/utils/wait_event.h b/src/include/utils/wait_event.h
+index 9f18a753..917534d3 100644
+--- a/src/include/utils/wait_event.h
++++ b/src/include/utils/wait_event.h
+@@ -28,11 +28,24 @@
+ 
+ /* enums for wait events */
+ #include "utils/wait_event_types.h"
++#include "miscadmin.h"
++#include "storage/proc.h"
++#include "utils/elog.h"
+ 
+ extern const char *pgstat_get_wait_event(uint32 wait_event_info);
+ extern const char *pgstat_get_wait_event_type(uint32 wait_event_info);
+ static inline void pgstat_report_wait_start(uint32 wait_event_info);
+ static inline void pgstat_report_wait_end(void);
++static inline void postgres_bpf_record_wait_start(uint32 wait_event_info, volatile void *lock, uint8_t type);
++static inline void postgres_bpf_record_relation_wait_start(const LOCKTAG *locktag,
++														   LOCKMODE lockmode,
++														   int32 owner_pid);
++static inline void postgres_bpf_record_relation_wait_end(const LOCKTAG *locktag,
++														 LOCKMODE lockmode);
++static inline void postgres_bpf_record_relation_acquire(const LOCKTAG *locktag,
++														LOCKMODE lockmode);
++static inline void postgres_bpf_record_relation_release(const LOCKTAG *locktag,
++														LOCKMODE lockmode);
+ extern void pgstat_set_wait_event_storage(uint32 *wait_event_info);
+ extern void pgstat_reset_wait_event_storage(void);
+ 
+@@ -62,6 +75,20 @@ extern void WaitEventCustomShmemInit(void);
+ extern Size WaitEventCustomShmemSize(void);
+ extern char **GetWaitEventCustomNames(uint32 classId, int *nwaitevents);
+ 
++/*
++ * Reporting of wait events and relation locks to the sched_ext scheduler
++ * through the BPF user ring buffer pinned at /sys/fs/bpf/postgres_rb.
++ * Compiled in with -DENABLE_SPINLOCK_OWNER_TRACKING.
++ */
++extern void postgres_bpf_record_wait(uint32 wait_event_info, volatile void *lock,
++									 int is_start, int is_acquire_event, uint8_t type);
++extern void postgres_bpf_record_wait_with_owner(uint32 wait_event_info, uint64 lock,
++												int is_start, int is_acquire_event,
++												uint8_t type, int32 owner_pid);
++extern void init_bpf_ringbuf(void);
++extern struct user_ring_buffer *pg_rb_manager;
++
++
+ /* ----------
+  * pgstat_report_wait_start() -
+  *
+@@ -91,6 +118,96 @@ pgstat_report_wait_start(uint32 wait_event_info)
+ 	*(volatile uint32 *) my_wait_event_info = wait_event_info;
+ }
+ 
++#ifdef ENABLE_SPINLOCK_OWNER_TRACKING
++/*
++ * Open the ring buffer on first use in a regular backend. Returns whether it
++ * is available.
++ */
++static inline bool
++postgres_bpf_ringbuf_ready(void)
++{
++	if (MyBackendType != B_BACKEND)
++		return false;
++
++	if (unlikely(pg_rb_manager == NULL))
++	{
++		elog(LOG, "Attempting to initialize BPF ringbuf...");
++		init_bpf_ringbuf();
++		if (pg_rb_manager)
++			elog(LOG, "BPF ringbuf initialized successfully!");
++		else
++			elog(WARNING, "Failed to initialize BPF ringbuf (map not found?)");
++	}
++
++	return pg_rb_manager != NULL;
++}
++#endif
++
++/* Report the start of a spin delay on lock, see perform_spin_delay() */
++static inline void
++postgres_bpf_record_wait_start(uint32 wait_event_info, volatile void *lock, uint8_t type)
++{
++#ifdef ENABLE_SPINLOCK_OWNER_TRACKING
++	if (postgres_bpf_ringbuf_ready())
++		postgres_bpf_record_wait(wait_event_info, lock, 1, 0, type);
++#endif
++}
++
++static inline uint64
++postgres_bpf_relation_lock_key(const LOCKTAG *locktag)
++{
++	/* database OID, relation OID */
++	return ((uint64) locktag->locktag_field1 << 32) | locktag->locktag_field2;
++}
++
++static inline void
++postgres_bpf_record_relation_event(const LOCKTAG *locktag, LOCKMODE lockmode,
++								   int is_start, int is_acquire_event,
++								   int32 owner_pid)
++{
++#ifdef ENABLE_SPINLOCK_OWNER_TRACKING
++	if (locktag->locktag_lockmethodid != DEFAULT_LOCKMETHOD ||
++		locktag->locktag_type != LOCKTAG_RELATION)
++		return;
++
++	/* Only start events open the ring buffer */
++	if (unlikely(pg_rb_manager == NULL) && !is_start)
++		return;
++
++	if (postgres_bpf_ringbuf_ready())
++		postgres_bpf_record_wait_with_owner(PG_WAIT_LOCK | LOCKTAG_RELATION,
++											postgres_bpf_relation_lock_key(locktag),
++											is_start, is_acquire_event,
++											(uint8_t) lockmode, owner_pid);
++#endif
++}
++
++static inline void
++postgres_bpf_record_relation_wait_start(const LOCKTAG *locktag,
++										LOCKMODE lockmode,
++										int32 owner_pid)
++{
++	postgres_bpf_record_relation_event(locktag, lockmode, 1, 0, owner_pid);
++}
++
++static inline void
++postgres_bpf_record_relation_wait_end(const LOCKTAG *locktag, LOCKMODE lockmode)
++{
++	postgres_bpf_record_relation_event(locktag, lockmode, 0, 0, 0);
++}
++
++static inline void
++postgres_bpf_record_relation_acquire(const LOCKTAG *locktag, LOCKMODE lockmode)
++{
++	postgres_bpf_record_relation_event(locktag, lockmode, 1, 1, 0);
++}
++
++static inline void
++postgres_bpf_record_relation_release(const LOCKTAG *locktag, LOCKMODE lockmode)
++{
++	postgres_bpf_record_relation_event(locktag, lockmode, 0, 1, 0);
++}
++
+ /* ----------
+  * pgstat_report_wait_end() -
+  *
+@@ -100,6 +217,11 @@ pgstat_report_wait_start(uint32 wait_event_info)
+ static inline void
+ pgstat_report_wait_end(void)
+ {
++#ifdef ENABLE_SPINLOCK_OWNER_TRACKING
++	if (likely(pg_rb_manager != NULL))
++		postgres_bpf_record_wait(*my_wait_event_info, NULL, 0, 0, 0);
++#endif
++
+ 	/* see pgstat_report_wait_start() */
+ 	*(volatile uint32 *) my_wait_event_info = 0;
+ }
+-- 
+2.47.3
+
