@@ -2,7 +2,7 @@
 
 This repository contains the implementation of the **Unfair Scheduler**, a selectively unfair `sched_ext` eBPF scheduler designed for mixed database workloads.
 
-For more details, see our paper: https://arxiv.org/abs/2605.02377
+For more details, see our paper [Unfair by design: eBPF-based scheduling of mixed database workloads](https://www.vldb.org/pvldb/volumes/20/paper/Unfair%20by%20design%3A%20eBPF-based%20scheduling%20of%20mixed%20database%20workloads) (PVLDB 20(3): 649-662), accepted at VLDB 2027.
 
 ## Code Structure
 
