@@ -25,6 +25,9 @@ u64 cvtime_now;
 u64 fallback_vtime_now;
 #endif
 
+/* Assignment counts describe contention only in pinned mode. Preserve
+ * the independent boost policy when lock hints are enabled. */
+#define SHARED_FOREGROUND (PIN_TASKS && !LOCK_HINTING)
 #define LOCAL_PARTITIONS (WEIGHTED_FALLBACK_DSQ && PIN_TASKS && RT_ACTIVE_CHECK && !LOCK_HINTING && !DEBUG)
 
 UEI_DEFINE(uei);
@@ -130,16 +133,19 @@ struct task_ctx {
 #endif
 
 #if WEIGHTED_FALLBACK_DSQ
-    u64     fallback_slice_ns;
+    /* Keep the fallback flags together before the aligned counters. */
 #if LOCAL_PARTITIONS
     u8      shared_only;
 #endif
     u8      fallback_weighted; // task is resident in weighted fallback DSQ
+    u64     fallback_slice_ns;
+#endif
+
+#if DEBUG || SHARED_FOREGROUND
+    u64 run_start_exec_ns;
 #endif
 
 #if DEBUG
-    u64 run_start_exec_ns;
-
     u64 first_enq_ts;     // armed timestamp for enqueue->dispatch latency
     u8  rt_enq_bucket;
 #endif
@@ -2484,6 +2490,18 @@ void BPF_STRUCT_OPS(enqueue, struct task_struct *p, u64 enq_flags)
 #if WEIGHTED_FALLBACK_DSQ
                 taskc->fallback_weighted = 0;
 #endif
+#if SHARED_FOREGROUND
+                /* An urgent bound worker may complete I/O for a sleeping
+                 * peer. On a shared foreground CPU it cannot wait out a
+                 * full compute slice or execute on another CPU. */
+                if ((enq_flags & SCX_ENQ_WAKEUP) && (p->flags & PF_WQ_WORKER) &&
+                    p->scx.weight > 100) {
+                    struct cpu_ctx *target = find_cpu_ctx(scx_bpf_task_cpu(p));
+
+                    if (target && target->rt_assigned_cnt > 1)
+                        enq_flags |= SCX_ENQ_PREEMPT;
+                }
+#endif
                 scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, SCX_SLICE_DFL,
                     enq_flags);
             } else
@@ -2717,9 +2735,9 @@ void BPF_STRUCT_OPS(running, struct task_struct *p)
             pi_boost_inc(taskc, cpu, p->pid);
 #endif
 
-        #if DEBUG
-            taskc->run_start_exec_ns = p->se.sum_exec_runtime;
-        #endif
+#if DEBUG || SHARED_FOREGROUND
+        taskc->run_start_exec_ns = p->se.sum_exec_runtime;
+#endif
     }
 
     log("\trunning cpu=%d: pid %d comm %s (cur_cgid <= %llu, slice=%llu)", (cgc ? 2 : 0), cpu, p->pid, p->comm, cgid, p->scx.slice);
@@ -2788,29 +2806,39 @@ void BPF_STRUCT_OPS(stopping, struct task_struct *p, bool runnable)
     rt_class = cgc && cgc->rt_class;
 #endif
 
-    /*
-    * Scale the execution time by the inverse of the weight and charge.
-    * Pinned BK tasks in FALLBACK_DSQ don't go through cgv_tree_bk, so make
-    * their task vtime carry the cgroup weight directly.
-    */
+    u64 charged_slice = task_slice_ns;
 #if WEIGHTED_FALLBACK_DSQ
-    if (taskc->fallback_weighted && cgc && !cgc->rt_class) {
-        u64 charged_slice = taskc->fallback_slice_ns ?: task_slice_ns;
-        u64 used = charged_slice > p->scx.slice ? charged_slice - p->scx.slice : 0;
+    bool weighted = taskc->fallback_weighted && cgc && !cgc->rt_class;
+    if (weighted && taskc->fallback_slice_ns)
+        charged_slice = taskc->fallback_slice_ns;
+#endif
+    u64 used = charged_slice > p->scx.slice ? charged_slice - p->scx.slice : 0;
+
+#if SHARED_FOREGROUND
+    /* SCX_ENQ_PREEMPT clears the victim's remaining slice. On shared
+     * foreground CPUs a wakeup can interrupt a very short run, so cap
+     * that charge at the actual execution time since running(). */
+    if (!p->scx.slice && cpuc && cpuc->rt_assigned_cnt > 1) {
+        u64 elapsed = p->se.sum_exec_runtime - taskc->run_start_exec_ns;
+
+        if (elapsed < used)
+            used = elapsed;
+    }
+#endif
+
+#if WEIGHTED_FALLBACK_DSQ
+    /* Pinned fallback tasks carry the cgroup weight directly. */
+    if (weighted) {
         p->scx.dsq_vtime += used * HWEIGHT_ONE / (cgc->hweight ?: 1);
         if (time_before(fallback_vtime_now, p->scx.dsq_vtime))
             fallback_vtime_now = p->scx.dsq_vtime;
     } else {
-        u64 used = task_slice_ns > p->scx.slice ? task_slice_ns - p->scx.slice : 0;
         p->scx.dsq_vtime += used * 100 / p->scx.weight;
     }
     taskc->fallback_weighted = 0;
     taskc->fallback_slice_ns = 0;
 #else
-    {
-        u64 used = task_slice_ns > p->scx.slice ? task_slice_ns - p->scx.slice : 0;
-        p->scx.dsq_vtime += used * 100 / p->scx.weight;
-    }
+    p->scx.dsq_vtime += used * 100 / p->scx.weight;
 #endif
 
 #if RT_VTIME
