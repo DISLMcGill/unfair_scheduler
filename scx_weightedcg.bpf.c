@@ -2481,17 +2481,13 @@ static void update_active_weight_sums(struct cgroup *cgrp, bool runnable)
 
 void BPF_STRUCT_OPS(runnable, struct task_struct *p, u64 enq_flags)
 {
-    struct cgroup *cgrp;
-    struct cgrp_ctx *cgc;
-
-    cgrp = scx_bpf_task_cgroup(p);
-    cgc = find_cgrp_ctx(cgrp);
+    struct cgroup *cgrp = scx_bpf_task_cgroup(p);
 
 #if DEBUG
+    struct cgrp_ctx *cgc = find_cgrp_ctx(cgrp);
     u8 rt_class = cgc ? cgc->rt_class : 0;
     log("\trunnable: pid %d comm %s rt_class=%u", rt_class, p->pid, p->comm, rt_class);
 #endif
-    refresh_cgrp_cpuset( cgrp->kn->id, p );
     update_active_weight_sums(cgrp, true);
     bpf_cgroup_release(cgrp);
 }
@@ -2858,23 +2854,11 @@ static bool try_pick_next_cgroup(u64 *cgidp, struct bpf_rb_root *cgv_tree, s32 c
         return true;
     }
 
-    struct cpuset_bits *st = bpf_map_lookup_elem(&cpuset_map, &cgid);
-    if (!st || !st->init || !mask_test_cpu(st, (u32)cpu)) 
-    {
-        log("\t\ttry_pick_next_cgroup: cgid %llu not allowed on cpu %d (is RT tree %d)",
-            (&cgv_tree_rt == cgv_tree) ? 1 : 0, cgid, cpu, &cgv_tree_rt == cgv_tree);
-
-        bpf_spin_lock(&cgv_tree_lock);
-        cgv_node->cvtime += cgrp_slice_ns * HWEIGHT_ONE / (cgc->hweight ?: 1);
-        bpf_rbtree_add(cgv_tree, &cgv_node->rb_node, cgv_node_less);
-        bpf_spin_unlock(&cgv_tree_lock);
-
-        stat_inc(STAT_PNC_AFFINITY);
-
-        bpf_cgroup_release(cgrp);
-        return false;
-    }
-
+    /* Only unrestricted background tasks enter a per-cgroup DSQ.
+     * A sibling's affinity is not a valid filter for the whole queue.
+     * move_to_local checks each task's current mask before migration.
+     * RT placement still takes its own mask snapshot in assign_rt_cpu().
+     */
     enum cpu_runcls cls = cpu_cls(cpu, 0);
     if ( cls == CPU_RT )
     {
