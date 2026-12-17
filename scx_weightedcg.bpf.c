@@ -3166,17 +3166,9 @@ static bool try_pick_next_cgroup(u64 *cgidp, struct bpf_rb_root *cgv_tree, s32 c
     cgv_node->cvtime += cgrp_slice_ns * HWEIGHT_ONE / (cgc->hweight ?: 1);
     cgrp_cap_budget(cgv_node, cgc); 
 
-    u64 cvtime = cgv_node->cvtime;
-
     bpf_rbtree_add(cgv_tree, &cgv_node->rb_node, cgv_node_less);
 
     bpf_spin_unlock(&cgv_tree_lock);
-
-    // TODO: REMOVE THIS
-    if ( cvtime > 3000000000000000000ULL )
-    {
-        scx_bpf_error( "CVTIME OVERFLOW!");
-    }
 
     *cgidp = cgid;
     stat_inc(STAT_PNC_NEXT);
