@@ -88,24 +88,24 @@ static void read_cgrp_stats(struct scx_weightedcg_bpf *skel)
 			{
 				if ( val.rt_class )
 				{
-					printf("CGRP LAT   name:%6s     RT:%6u weight:%6lu idle cnt:%4luk idle avg:%6.4f idle max:%6.2f bk cnt:%4luk bk avg:%6.4f bk max:%6.2f rt cnt:%4luk rt avg:%6.2f rt max:%6.2f\n",
+					printf("CGRP LAT   name:%6s     RT:%6u weight:%6u idle cnt:%4lluk idle avg:%6.4f idle max:%6.2f bk cnt:%4lluk bk avg:%6.4f bk max:%6.2f rt cnt:%4lluk rt avg:%6.2f rt max:%6.2f\n",
 						val.name,
 						val.rt_class,
 						val.weight,
-						val.enq_idle_cnt / 1000,
+						(unsigned long long)(val.enq_idle_cnt / 1000),
 						avg_ms(val.enq_idle_sum_ns, val.enq_idle_cnt),
 						ns_to_ms(val.enq_idle_max),
-						val.enq_bk_cnt / 1000,
+						(unsigned long long)(val.enq_bk_cnt / 1000),
 						avg_ms(val.enq_bk_sum_ns, val.enq_bk_cnt),
 						ns_to_ms(val.enq_bk_max),
-						val.enq_rt_cnt / 1000,
+						(unsigned long long)(val.enq_rt_cnt / 1000),
 						avg_ms(val.enq_rt_sum_ns, val.enq_rt_cnt),
 						ns_to_ms(val.enq_rt_max)
 					);
 				}
 				else 
 				{
-					printf("CGRP LAT   name:%6s     RT:%6u weight:%6lu  enq: %6llu  dp:%6llu dp avg:%6.4f  dp max:%6.2f move cnt:%6llu\n",
+					printf("CGRP LAT   name:%6s     RT:%6u weight:%6u  enq: %6llu  dp:%6llu dp avg:%6.4f  dp max:%6.2f move cnt:%6llu\n",
 						val.name,
 						val.rt_class,
 						val.weight,

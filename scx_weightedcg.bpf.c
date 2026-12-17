@@ -658,10 +658,9 @@ static __attribute__((noinline)) void balance_rt_assignments(void)
 
         bpf_for_each_map_elem(&rt_task_assignments, balance_rt_assignment_cb, &ctx, 0);
         if (!ctx.moved)
-            goto out;
+            break;
     }
 
-out:
 #if DEBUG
     log("\tRT_ASSIGN_DUMP_END", 1);
 #endif
