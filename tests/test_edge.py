@@ -1,0 +1,36 @@
+"""Edge cases of the scheduler: the loader's lifecycle."""
+
+import json
+import subprocess
+
+import pytest
+
+from ufs import REPO, skip
+from ufs import sched as scx
+from ufs.stats import BPFTOOL
+
+pytestmark = pytest.mark.quick
+
+
+# -- the loader ----------------------------------------------------------------
+
+def _pinned_map_id(path):
+    r = subprocess.run([BPFTOOL, "-j", "map", "show", "pinned", path], capture_output=True, text=True)
+    return json.loads(r.stdout)["id"] if r.returncode == 0 else None
+
+
+def test_second_loader_is_refused(scheduler, record_property):
+    """A second loader fails while the scheduler runs, and leaves the running
+    scheduler alone, including the pin of its lock-hint ring buffer
+    (LOCK_HINTING builds), which PostgreSQL opens by its path."""
+    if subprocess.run(["sh", "-c", f"command -v {BPFTOOL}"], capture_output=True).returncode:
+        skip(f"{BPFTOOL} not found (set BPFTOOL)")
+    path = "/sys/fs/bpf/postgres_rb"
+    before = _pinned_map_id(path)
+    r = subprocess.run([str(REPO / scx.LOADER)], cwd=REPO, capture_output=True, text=True, timeout=30)
+    after = _pinned_map_id(path)
+    record_property("second_loader", f"exit {r.returncode}: {(r.stdout + r.stderr)[-300:]}")
+    record_property("postgres_rb_ids", [before, after])
+    assert r.returncode != 0, "a second loader started"
+    scheduler.assert_healthy()
+    assert after == before, f"the pin {path} moved from map {before} to {after}, a map no scheduler uses"

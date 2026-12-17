@@ -1,0 +1,90 @@
+# Build the scheduler and run the test suite (tests/README.md) in a virtme-ng
+# VM, as the upstream scx CI does, on prebuilt kernels with sched_ext and the
+# sched_ext headers of their version (tests/vm/kernel-kit.sh): a current Debian
+# kernel, and two before Linux 7.1 changed scx_bpf_dsq_move_to_local(). Full
+# preemption, and voluntary on 6.18, the last LTS that offers it on x86 (from
+# 7.0 on only full and lazy, which behave the same for sched_ext).
+#
+# - push and pull request: offline harness tests, then quick tests and veristat
+# - on demand: quick and long tests
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      mark:
+        description: pytest marker expression
+        default: quick or long
+
+env:
+  VERISTAT_VERSION: v0.5.1
+
+jobs:
+  offline:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update -q && sudo apt-get install -y -q python3-pytest
+      - run: make test-offline
+
+  vm:
+    name: vm (${{ matrix.kernel }}, preempt=${{ matrix.preempt }})
+    needs: offline
+    runs-on: ubuntu-26.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - kernel: debian:7.3.4+deb13-amd64
+            preempt: full
+          - kernel: mainline:7.0.14
+            preempt: full
+          - kernel: mainline:6.18.68
+            preempt: voluntary
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Packages
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q \
+            clang llvm libbpf-dev bpftool libelf-dev zlib1g-dev libnuma-dev pkg-config \
+            qemu-system-x86 busybox-static python3-pytest pipx stress-ng
+          pipx install virtme-ng
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: KVM access
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: veristat
+        run: |
+          curl -fsSL "https://github.com/libbpf/veristat/releases/download/$VERISTAT_VERSION/veristat-$VERISTAT_VERSION-amd64.tar.gz" \
+            | sudo tar -xz -C /usr/local/bin veristat
+          sudo chmod +x /usr/local/bin/veristat   # the tarball has mode 0644
+          veristat --version
+
+      - name: Tests in the VM
+        env:
+          MARK: ${{ github.event.inputs.mark || 'quick' }}
+          UFS_VERISTAT: "1"
+          UFS_REQUIRE: "1"   # a missing tool fails instead of skipping
+          UFS_ARTIFACTS: results/ci
+        run: |
+          tests/vm/run.sh --kit "${{ matrix.kernel }}" --append preempt=${{ matrix.preempt }} --cpus 4 --memory 8G -- \
+            -m "$MARK" -rA --junitxml=results/ci/junit.xml
+
+      - name: Artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: results-${{ strategy.job-index }}
+          path: results/ci
+          if-no-files-found: ignore

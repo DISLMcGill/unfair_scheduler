@@ -1,3 +1,4 @@
+*.pyc
 *.log*
 *.txt
 *.o
@@ -12,3 +13,6 @@ bench.md
 scx_flatcg.bpf.c
 scx_flatcg.h
 dummy*
+results/
+__pycache__/
+.pytest_cache/

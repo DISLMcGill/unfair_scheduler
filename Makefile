@@ -6,22 +6,25 @@ SCHED_NAME := $(LOADER_NAME).bpf
 KVER=$(shell uname -r)
 
 # Strip distro-specific suffixes (e.g. -generic, -amd64) from kernel version
-BASVER=$(shell echo "$(KVER)" | sed -e 's/-.*//' -e 's/[[:space:]]//g')
+BASVER=$(shell echo "$(KVER)" | sed -e 's/[-+].*//' -e 's/[[:space:]]//g')
 
-KERNEL_SRC_DIR := linux-$(BASVER)
+KERNEL_SRC_DIR ?= linux-$(BASVER)
 
 # --- loader config ---
 CC      ?= cc
-CFLAGS = -O2 -g -std=gnu11
+# EXTRA_CFLAGS, e.g. -I for libbpf headers outside /usr/include
+CFLAGS = -O2 -g -std=gnu11 $(EXTRA_CFLAGS)
 # BPF ISA v3 for the 32-bit atomics (__sync_* on u32); older clang defaults to v1
 BPF_CFLAGS = $(CFLAGS) -mcpu=v3
 PKGCONF ?= pkg-config
-LIBBPF_CFLAGS := $(shell $(PKGCONF) --cflags libbpf)
-LIBBPF_LIBS   := $(shell $(PKGCONF) --libs   libbpf)
-NUMA_CFLAGS   := $(shell $(PKGCONF) --cflags numa)
-NUMA_LIBS     := $(shell $(PKGCONF) --libs   numa)
+BPFTOOL ?= bpftool
+LIBBPF_CFLAGS = $(shell $(PKGCONF) --cflags libbpf)
+LIBBPF_LIBS   ?= $(shell $(PKGCONF) --libs   libbpf)
+NUMA_CFLAGS   = $(shell $(PKGCONF) --cflags numa)
+NUMA_LIBS     = $(shell $(PKGCONF) --libs   numa)
 
-.PHONY: all build vmlinux start stop logs state loader start_loader clean
+.PHONY: all build vmlinux start stop logs state loader start_loader clean \
+	test test-offline vm-test veristat
 
 all: build stop loader start_loader
 
@@ -31,14 +34,14 @@ build: $(SCHED_NAME).c
 	  -I $(KERNEL_SRC_DIR)/tools/sched_ext/include \
 	  -I $(KERNEL_SRC_DIR)/tools/sched_ext/include/bpf-compat \
 	  -c $(SCHED_NAME).c -o $(SCHED_NAME).o
-	bpftool gen skeleton $(SCHED_NAME).o > $(SCHED_NAME).skel.h
+	$(BPFTOOL) gen skeleton $(SCHED_NAME).o > $(SCHED_NAME).skel.h
 
 vmlinux:
-	bpftool btf dump file /sys/kernel/btf/vmlinux format c > vmlinux.h
+	$(BPFTOOL) btf dump file /sys/kernel/btf/vmlinux format c > vmlinux.h
 
 start: stop
 	# ./clear_traces.sh
-	sudo bpftool struct_ops register $(SCHED_NAME).o /sys/fs/bpf/sched_ext
+	sudo $(BPFTOOL) struct_ops register $(SCHED_NAME).o /sys/fs/bpf/sched_ext
 
 stop:
 	sudo rm -rf /sys/fs/bpf/sched_ext
@@ -71,3 +74,27 @@ start_loader: loader
 
 clean:
 	rm -f $(SCHED_NAME).o $(SCHED_NAME).skel.h $(LOADER_NAME)
+
+# ------------------------------
+# Tests (see tests/README.md)
+# ------------------------------
+PYTEST ?= python3 -m pytest
+# pytest marker expression: quick, long, or "quick or long"
+MARK   ?= quick
+CPUS   ?= 4
+
+# On a machine with a sched_ext kernel; the scheduler must not be running
+test: build loader
+	sudo -E $(PYTEST) -m "$(MARK)" $(PYTEST_ARGS)
+
+# The harness's own unit tests: no root, no sched_ext
+test-offline:
+	$(PYTEST) tests/test_harness.py
+
+# In a virtme-ng VM with a sched_ext kernel (VM_KERNEL, see tests/vm/run.sh)
+vm-test:
+	tests/vm/run.sh --cpus $(CPUS) -- -m "$(MARK)" $(PYTEST_ARGS)
+
+# Verifier statistics of every program (https://github.com/libbpf/veristat)
+veristat: build
+	sudo veristat $(SCHED_NAME).o

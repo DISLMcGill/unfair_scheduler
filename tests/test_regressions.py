@@ -1,0 +1,76 @@
+"""Regression tests for fixed scheduler bugs: each test failed (most by
+ejecting the scheduler) before its fix."""
+
+import subprocess
+import time
+
+import pytest
+
+from ufs import limits, skip
+from ufs.load import BUSY, Procs, affinity_hopper, busy_loops, nproc, require, stress_ng
+
+
+@pytest.mark.quick
+def test_cgroup_churn(scheduler, layout):
+    """Short-lived cgroups whose CPU-bound tasks exit right before the rmdir.
+    Before the cgv_node stash moved into the cgroup's storage, this ejected
+    the scheduler after 11 cgroups ("unexpected !NULL cgv_node stash")."""
+    n = limits.env_int("UFS_CHURN_N", 300)
+    for i in range(n):
+        cg = layout.child(f"churn{i}")
+        procs = Procs()
+        procs.start(cg, ["timeout", "0.05", *BUSY], 4)
+        for p in procs.procs:
+            p.wait()
+        cg.remove()
+        if i % 10 == 9 or i == n - 1:
+            scheduler.assert_healthy(f"after {i + 1} cgroups")
+
+
+@pytest.mark.long
+def test_loader_reports_under_saturation(scheduler, layout):
+    """The loader is RT, so its statistics keep coming under RT saturation."""
+    dur = 20
+    with busy_loops(layout.hw, nproc()):
+        t0 = time.monotonic()
+        time.sleep(dur)
+        blocks = scheduler.out.seq_times(since=t0)
+    expected = dur / 2  # one block every 2 s
+    assert len(blocks) >= limits.LOADER_BLOCKS * expected, f"{len(blocks)} statistics blocks in {dur}s"
+
+
+@pytest.mark.quick
+def test_mixed_masks_in_one_rt_cgroup(scheduler, layout, record_property):
+    """Two processes per CPU in one RT cgroup keep switching between different
+    CPU masks (single CPUs, pairs, all) for 20 s, and sleep now and then. RT
+    placement must pick a CPU from each task's own mask. When it used one mask
+    per cgroup, copied from whichever task of the cgroup ran last, the kernel
+    ejected the scheduler ("SCX_DSQ_LOCAL[_ON] target CPU not allowed")."""
+    if nproc() < 2:
+        skip("needs at least 2 CPUs")
+    dur = 20
+    procs = Procs()
+    try:
+        procs.start(layout.hw, affinity_hopper(dur), 2 * nproc(), stdout=subprocess.PIPE)
+        changes = [int(p.communicate(timeout=dur + 60)[0] or 0) for p in procs.procs]
+    finally:
+        procs.stop()
+    record_property("mask_changes", sum(changes))
+    scheduler.assert_healthy()
+    assert min(changes) > 0, f"a process never changed its mask: {changes}"
+
+
+@pytest.mark.quick
+def test_stress_ng_in_rt(scheduler, layout, artifacts):
+    """The same with stress-ng in the RT tier only, for 20 s: CPU and fork
+    workers, and one worker that changes its own affinity as fast as it can.
+    With one mask per cgroup, the kernel ejected the scheduler in 5 of 6 runs.
+    It also left hundreds of RT counts per CPU behind, which the counter
+    check after the test catches."""
+    require("stress-ng")
+    if nproc() < 2:
+        skip("needs at least 2 CPUs")
+    p = stress_ng(layout.hw, 20)
+    out, _ = p.communicate(timeout=120)
+    (artifacts / "stress-ng.log").write_bytes(out)
+    scheduler.assert_healthy()
