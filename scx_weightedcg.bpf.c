@@ -145,7 +145,10 @@ struct task_ctx {
     u32     sel_cpu;
     u32     rt_cpu;         // stable CPU assigned to this RT task
 
-    u32     cur_cpu;        // where it's running
+    /* which per-CPU counter (rt_cnt/bk_cnt of which CPU) this task added its 1 to; per task, as only
+     * the task knows that. One word (cnt_pack() or CNT_NONE): the 1 is removed from that same counter,
+     * and the lock-hint boost can switch it atomically */
+    u32     cnt_at;
 
     u32     last_cpu;       // where it last ran
 
@@ -291,16 +294,20 @@ static __always_inline void decrement_enq_count( struct task_ctx *taskc, struct 
 
 /* PER-CPU ACCOUNTING START */
 
-static __always_inline void cnt_inc(struct cpu_ctx *cpuc, u32 cpu, s32 pid, bool is_rt)
+/* returns the count before the increment */
+static __always_inline u64 cnt_inc(struct cpu_ctx *cpuc, u32 cpu, s32 pid, bool is_rt)
 {
-    if (!cpuc) return;
+    u64 old;
+
+    if (!cpuc) return 0;
     if (is_rt) {
-        __sync_fetch_and_add(&cpuc->rt_cnt, 1);
+        old = __sync_fetch_and_add(&cpuc->rt_cnt, 1);
         #if RT_ACTIVE_CHECK
         cpuc->rt_active = 1;
         #endif
     }
-    else       __sync_fetch_and_add(&cpuc->bk_cnt, 1);
+    else       old = __sync_fetch_and_add(&cpuc->bk_cnt, 1);
+    return old;
 }
 
 static __always_inline void cnt_inc_pending(struct cpu_ctx *cpuc, u32 cpu)
@@ -1086,6 +1093,65 @@ static struct cgrp_ctx *find_ancestor_cgrp_ctx(struct cgroup *cgrp, int level)
     return cgc;
 }
 
+/*
+ * taskc->cnt_at: the CPU and class (rt_cnt or bk_cnt) a task is counted in, 0 = none.
+ * One word, so a count is always taken back in its own class, and the lock-hint
+ * boost on another CPU can change the class with one atomic op.
+ */
+#define CNT_NONE 0
+
+static __always_inline u32 cnt_pack(u32 cpu, bool rt)
+{
+    return ((cpu << 1) | (u32)rt) + 1;
+}
+
+static __always_inline u32 cnt_cpu_of(u32 v)
+{
+    return v == CNT_NONE ? nr_cpus : (v - 1) >> 1;
+}
+
+static __always_inline bool cnt_rt_of(u32 v)
+{
+    return (v - 1) & 1;
+}
+
+/* the CPU the task is counted on, or nr_cpus */
+static __always_inline u32 counted_cpu(struct task_ctx *taskc)
+{
+    return cnt_cpu_of(READ_ONCE(taskc->cnt_at));
+}
+
+/* take the count back, in the class it was counted in; returns its CPU or nr_cpus */
+static __always_inline u32 cnt_release(struct task_ctx *taskc, s32 pid, u64 cgid)
+{
+    u32 old, cpu;
+
+    if (READ_ONCE(taskc->cnt_at) == CNT_NONE)
+        return nr_cpus;
+
+    old = __sync_lock_test_and_set(&taskc->cnt_at, CNT_NONE);
+    cpu = cnt_cpu_of(old);
+
+    if (cpu >= nr_cpus)
+        return nr_cpus;
+    cnt_dec(find_cpu_ctx(cpu), cnt_rt_of(old), cpu, pid, cgid);
+    return cpu;
+}
+
+/* count the task on cpu; returns the count before */
+static __always_inline u64 cnt_add(struct task_ctx *taskc, struct cpu_ctx *cpuc,
+                                   u32 cpu, bool rt, s32 pid)
+{
+    u64 prev;
+
+    if (!cpuc)
+        return 0;
+    cnt_release(taskc, pid, 0);  /* not expected: enqueue() took back a requeued count */
+    prev = cnt_inc(cpuc, cpu, pid, rt);
+    WRITE_ONCE(taskc->cnt_at, cnt_pack(cpu, rt));
+    return prev;
+}
+
 #if LOCK_HINTING
 
 #define FCG_MAX_PI_EVENTS 4
@@ -1128,55 +1194,58 @@ struct {
     __type(value, u32); // owner PID
 } pi_waiter_owner_map SEC(".maps");
 
-static __always_inline void pi_convert_running_task(struct task_ctx *taskc,
-                                                    bool to_rt)
+/* runs on the waiter's CPU: count in the new class, swap the class, drop the old count */
+static __always_inline void pi_convert_count(struct task_ctx *taskc,
+                                             bool to_rt)
 {
     struct cpu_ctx *cpuc;
-    u32 cpu;
-    u64 old;
+    u32 cur, cpu;
 
-    if (!taskc || taskc->cur_cpu >= nr_cpus)
+    if (!taskc)
         return;
 
-    cpu = taskc->cur_cpu;
+    cur = READ_ONCE(taskc->cnt_at);
+    cpu = cnt_cpu_of(cur);
+    if (cpu >= nr_cpus || cnt_rt_of(cur) == to_rt)
+        return;
+
     cpuc = find_cpu_ctx(cpu);
     if (!cpuc)
         return;
 
-    if (to_rt) {
-        old = __sync_fetch_and_sub(&cpuc->bk_cnt, 1);
-        if (old == 0) {
-            __sync_fetch_and_add(&cpuc->bk_cnt, 1);
-            return;
-        }
+    cnt_inc(cpuc, cpu, 0, to_rt);
+    /* switch only if cnt_at is unchanged; else the holder stopped or was recounted: undo */
+    if (__sync_val_compare_and_swap(&taskc->cnt_at, cur, cnt_pack(cpu, to_rt)) != cur) {
+        cnt_dec(cpuc, to_rt, cpu, 0, 0);
+        return;
+    }
+    cnt_dec(cpuc, !to_rt, cpu, 0, 0);
+}
 
-        __sync_fetch_and_add(&cpuc->rt_cnt, 1);
+static __always_inline void pi_boost_cnt_dec(u32 cpu, s32 pid)
+{
+    struct cpu_ctx *cpuc = find_cpu_ctx(cpu);
+    u64 old;
+
+    if (!cpuc)
+        return;
+    old = __sync_fetch_and_sub(&cpuc->pi_boost_cnt, 1);
+    if (old == 0) {
+        log("\tpi_boost_dec: ERROR, pi_boost_cnt underflow on cpu %u for pid %d",
+            0, cpu, pid);
         __sync_fetch_and_add(&cpuc->pi_boost_cnt, 1);
-        taskc->pi_boosted_cpu = cpu;
-    } else {
-        old = __sync_fetch_and_sub(&cpuc->rt_cnt, 1);
-        if (old == 0) {
-            __sync_fetch_and_add(&cpuc->rt_cnt, 1);
-            return;
-        }
-
-        __sync_fetch_and_add(&cpuc->bk_cnt, 1);
-
-        old = __sync_fetch_and_sub(&cpuc->pi_boost_cnt, 1);
-        if (old == 0)
-            __sync_fetch_and_add(&cpuc->pi_boost_cnt, 1);
-
-        taskc->pi_boosted_cpu = nr_cpus;
     }
 }
 
+/* pi_boosted_cpu changes only by exchange, and the reservation is added before it is published */
 static __always_inline void pi_boost_inc(struct task_ctx *taskc, u32 cpu, s32 pid)
 {
     struct cpu_ctx *cpuc;
+    u32 old;
 
-    if (!taskc)
+    if (!taskc || cpu >= nr_cpus)
         return;
-    if (taskc->pi_boosted_cpu == cpu)
+    if (READ_ONCE(taskc->pi_boosted_cpu) == cpu)
         return;
 
     cpuc = find_cpu_ctx(cpu);
@@ -1184,33 +1253,22 @@ static __always_inline void pi_boost_inc(struct task_ctx *taskc, u32 cpu, s32 pi
         return;
 
     __sync_fetch_and_add(&cpuc->pi_boost_cnt, 1);
-    taskc->pi_boosted_cpu = cpu;
+    old = __sync_lock_test_and_set(&taskc->pi_boosted_cpu, cpu);
+    if (old < nr_cpus)
+        pi_boost_cnt_dec(old, pid);  /* the old one, or ours twice */
 }
 
 static __always_inline void pi_boost_dec(struct task_ctx *taskc, s32 pid)
 {
-    struct cpu_ctx *cpuc;
     u32 cpu;
-    u64 old;
 
-    if (!taskc)
+    /* a reservation taken after this read is given back by its taker */
+    if (!taskc || READ_ONCE(taskc->pi_boosted_cpu) >= nr_cpus)
         return;
 
-    cpu = taskc->pi_boosted_cpu;
-    if (cpu >= nr_cpus)
-        return;
-
-    cpuc = find_cpu_ctx(cpu);
-    taskc->pi_boosted_cpu = nr_cpus;
-    if (!cpuc)
-        return;
-
-    old = __sync_fetch_and_sub(&cpuc->pi_boost_cnt, 1);
-    if (old == 0) {
-        log("\tpi_boost_dec: ERROR, pi_boost_cnt underflow on cpu %u for pid %d",
-            0, cpu, pid);
-        __sync_fetch_and_add(&cpuc->pi_boost_cnt, 1);
-    }
+    cpu = __sync_lock_test_and_set(&taskc->pi_boosted_cpu, nr_cpus);
+    if (cpu < nr_cpus)
+        pi_boost_cnt_dec(cpu, pid);
 }
 
 static __always_inline void pi_set_task_rt(struct task_ctx *taskc, s32 pid)
@@ -1222,8 +1280,18 @@ static __always_inline void pi_set_task_rt(struct task_ctx *taskc, s32 pid)
 
     old = __sync_fetch_and_add(&taskc->pi_waiter_cnt, 1);
     if (old == 0) {
-        pi_convert_running_task(taskc, true);
+        u32 cpu;
+
+        /* the class first: a holder counted from now on is counted as RT */
         taskc->rt_class = 1;
+        pi_convert_count(taskc, true);
+        cpu = counted_cpu(taskc);
+        if (cpu < nr_cpus) {
+            pi_boost_inc(taskc, cpu, pid);
+            /* it stopped meanwhile: give the reservation back */
+            if (counted_cpu(taskc) != cpu)
+                pi_boost_dec(taskc, pid);
+        }
         stat_inc(STAT_LOCK_HINT_BOOST);
         log("\tpi_set_task_rt: pid %d boosted to RT", 2, pid);
     }
@@ -1243,8 +1311,9 @@ static __always_inline void pi_clear_task_rt(struct task_ctx *taskc, s32 pid)
     }
 
     if (old == 1) {
-        pi_convert_running_task(taskc, false);
         taskc->rt_class = taskc->cgrp_rt_class;
+        pi_convert_count(taskc, taskc->cgrp_rt_class);
+        pi_boost_dec(taskc, pid);
         log("\tpi_clear_task_rt: pid %d restored to class %u",
             2, pid, (u32)taskc->rt_class);
     }
@@ -2023,7 +2092,7 @@ static __always_inline s32 try_wake_assigned_rt(struct task_struct *p,
         return -1;
 
     u64 flags = SCX_ENQ_CPU_SELECTED;
-    u64 previous = __sync_fetch_and_add(&target->rt_cnt, 1);
+    u64 previous = cnt_add(taskc, target, cpu, true, pid);
     if (!previous)
         flags |= SCX_ENQ_HEAD | SCX_ENQ_PREEMPT;
 #if RT_VTIME
@@ -2035,11 +2104,7 @@ static __always_inline s32 try_wake_assigned_rt(struct task_struct *p,
             flags |= SCX_ENQ_PREEMPT;
     }
 #endif
-#if RT_ACTIVE_CHECK
-    target->rt_active = 1;
-#endif
     taskc->rt_cpu = cpu;
-    taskc->cur_cpu = cpu;
     taskc->sel_cpu = nr_cpus;
     stat_inc(STAT_DIRECT_RT);
     scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, task_slice_ns, flags);
@@ -2150,7 +2215,7 @@ s32 BPF_STRUCT_OPS(select_cpu, struct task_struct *p, s32 prev_cpu, u64 wake_fla
                 }
                 #endif
                 
-                cnt_inc(tgtc, tgt, p->pid, true);
+                cnt_add(taskc, tgtc, tgt, true, p->pid);
             }
 
             u64 rt_flags = SCX_ENQ_CPU_SELECTED;
@@ -2159,7 +2224,6 @@ s32 BPF_STRUCT_OPS(select_cpu, struct task_struct *p, s32 prev_cpu, u64 wake_fla
 
             scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | tgt, task_slice_ns, rt_flags);
 
-            taskc->cur_cpu = tgt;
             #if !PIN_TASKS
                 rt_clear_claim(tgt, p->pid);
             #endif
@@ -2321,6 +2385,9 @@ void BPF_STRUCT_OPS(enqueue, struct task_struct *p, u64 enq_flags)
         return;
     }
 
+    /* requeued before it ran (affinity, nice, policy, cpuset change): take back its count */
+    cnt_release(taskc, p->pid, 0);
+
     cgrp = scx_bpf_task_cgroup(p);
 
     cgc = find_cgrp_ctx(cgrp);
@@ -2386,7 +2453,7 @@ void BPF_STRUCT_OPS(enqueue, struct task_struct *p, u64 enq_flags)
             }
             #endif
 
-            cnt_inc(tgtc, tgt, p->pid, true);
+            cnt_add(taskc, tgtc, tgt, true, p->pid);
         }
         
         // Task direct enqueue 
@@ -2399,8 +2466,6 @@ void BPF_STRUCT_OPS(enqueue, struct task_struct *p, u64 enq_flags)
         taskc->fallback_weighted = 0;
 #endif
         scx_bpf_dsq_insert( p, SCX_DSQ_LOCAL_ON | tgt, task_slice_ns, rt_flags );
-
-        taskc->cur_cpu = tgt;
 
         #if !PIN_TASKS
             rt_clear_claim( tgt, p->pid );
@@ -2673,11 +2738,9 @@ void BPF_STRUCT_OPS(running, struct task_struct *p)
     if (taskc) {
         taskc->last_cpu = cpu;
         
-        if (taskc->cur_cpu == nr_cpus)
+        if (counted_cpu(taskc) == nr_cpus)
         {
-            taskc->cur_cpu = cpu;
-
-            cnt_inc(cpuc, cpu, p->pid, rt_class);
+            cnt_add(taskc, cpuc, cpu, rt_class, p->pid);
             cnt_dec_pending(cpuc, cpu, p->pid, cgid);
         }
 
@@ -2810,26 +2873,24 @@ void BPF_STRUCT_OPS(stopping, struct task_struct *p, bool runnable)
 		taskc->bypassed_at = 0;
 	}
 
-#if LOCK_HINTING
-    pi_boost_dec(taskc, p->pid);
-#endif
 	bpf_cgroup_release(cgrp);
 
 log_and_out:
 /* Clear per-CPU current cgid only on sleep so select_cpu can consider this CPU again */
 
-    if ( taskc && taskc->cur_cpu != nr_cpus )
+    if ( taskc )
     {
-        if ( taskc->cur_cpu != cpu )
+        u32 cnt_cpu = cnt_release(taskc, p->pid, cgid);
+
+        if ( cnt_cpu < nr_cpus && cnt_cpu != cpu )
         {
-            log("\tstopping: ERROR, task->cur_cpu (%d) != cpu (%d) for pid %d!!!", rt_class, taskc->cur_cpu, cpu, p->pid);
+            log("\tstopping: ERROR, counted on cpu %d != cpu (%d) for pid %d!!!", rt_class, cnt_cpu, cpu, p->pid);
         }
 
-        struct cpu_ctx *cpuc = find_cpu_ctx(taskc->cur_cpu);
-
-        cnt_dec( cpuc, rt_class, taskc->cur_cpu, p->pid, cgid);
-
-        taskc->cur_cpu = nr_cpus;
+#if LOCK_HINTING
+        /* after the count: see pi_set_task_rt() */
+        pi_boost_dec(taskc, p->pid);
+#endif
     }
     
 #if DEBUG
@@ -3452,7 +3513,7 @@ s32 BPF_STRUCT_OPS(init_task, struct task_struct *p,
     if (!taskc)
         return -ENOMEM;
 
-    taskc->cur_cpu          = nr_cpus;
+    taskc->cnt_at           = CNT_NONE;
     taskc->sel_cpu          = nr_cpus;
     taskc->last_cpu         = nr_cpus;
     taskc->enq_cgid         = 0;
@@ -3608,24 +3669,10 @@ void BPF_STRUCT_OPS(cgroup_move, struct task_struct *p,
         release_rt_cpu_assignment(p, taskc);
     }
 
-    u32 cur_cpu = taskc->cur_cpu;
-    if ( cur_cpu >= nr_cpus )
-        return;
-
-    log("\tcgroup_move: moving task %d on CPU %d from cgroup %llu to cgroup %llu!!!", was_rt, p->pid, cur_cpu, from->kn->id, to->kn->id);
-
-    struct cpu_ctx *cpuc = bpf_map_lookup_elem(&cpu_ctx, &cur_cpu);
-    if (!cpuc)
-        return;
-
-    cnt_dec(cpuc, was_rt, cur_cpu, p->pid, from->kn->id);
-
-    /*
-     * The task is no longer charged to its old scheduling residency. Clearing
-     * cur_cpu prevents stopping() from decrementing the old count again; the
-     * normal enqueue/running path will charge it using its destination class.
-     */
-    taskc->cur_cpu = nr_cpus;
+    /* the new class is counted by the next enqueue or running() */
+    u32 cur_cpu = cnt_release(taskc, p->pid, from->kn->id);
+    if ( cur_cpu < nr_cpus )
+        log("\tcgroup_move: moving task %d on CPU %d from cgroup %llu to cgroup %llu!!!", was_rt, p->pid, cur_cpu, from->kn->id, to->kn->id);
 }
 
 s32 BPF_STRUCT_OPS_SLEEPABLE(init)
@@ -3671,33 +3718,17 @@ void BPF_STRUCT_OPS(exit_task, struct task_struct *p, struct scx_exit_task_args 
 #if LOCK_HINTING
     rt_class = taskc->rt_class;
     cgid = taskc->current_cgid;
+#endif
+
+    /* the count first, then the reservation: see pi_set_task_rt() */
+    u32 cur_cpu = cnt_release(taskc, p->pid, 0);
+#if LOCK_HINTING
     pi_boost_dec(taskc, p->pid);
 #endif
-
-    u32 cur_cpu = taskc->cur_cpu;
     if ( cur_cpu >= nr_cpus )
-    {
         return;
-    }
-
-    struct cpu_ctx *cpuc = bpf_map_lookup_elem(&cpu_ctx, &cur_cpu);
-    if (!cpuc) return;
-
-#if !LOCK_HINTING
-    struct cgroup *cgrp = scx_bpf_task_cgroup(p);
-    if (cgrp) {
-        struct cgrp_ctx *cgc = find_cgrp_ctx(cgrp);
-
-        cgid = cgrp->kn->id;
-        if (cgc)
-            rt_class = task_base_rt_class(p, cgc->rt_class);
-        bpf_cgroup_release(cgrp);
-    }
-#endif
 
     log("\ttask_exit: task with pid %d (cgid %llu) exiting!!!", rt_class, p->pid, cgid);
-
-    cnt_dec( cpuc, rt_class, cur_cpu, p->pid, 0 );
     #if !PIN_TASKS
         rt_clear_claim( cur_cpu, p->pid );
     #endif
