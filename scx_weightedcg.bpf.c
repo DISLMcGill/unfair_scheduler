@@ -121,10 +121,6 @@ struct cgrp_ctx {
 	u8  rt_class;    		// 1=RT, 0=BK
 	u64 enq_count;        	// monotonic, bumps on every enqueue intent
 
-	struct bpf_spin_lock cpuset_lock;
-    __u64 cpuset_mask[MASK_WORDS];
-    __u32 cpuset_init;
-
 	/* NULL while the cgroup's node is on a cgv_tree. Freed with the cgroup. */
 	struct cgv_node __kptr *node;
 };
@@ -384,24 +380,17 @@ static __attribute__((noinline)) enum cpu_runcls cpu_cls(u32 cpu, u32 pid)
 /* PER-CPU ACCOUNTING END */
 
 
-/* CPUSET TRACKING START*/
+/* RT CPU ASSIGNMENT START */
 
 struct cpuset_bits {
     __u64 mask[MASK_WORDS];
     __u32 init;
 };
 
-struct {
-    __uint(type, BPF_MAP_TYPE_HASH);
-    __uint(max_entries, 16384);
-    __type(key, __u64); // cgid
-    __type(value, struct cpuset_bits);
-} cpuset_map SEC(".maps");
-
 struct rt_task_assignment {
     __u32 cpu;
     __u64 cgid;
-    struct cpuset_bits cpuset;
+    struct cpuset_bits cpuset;  /* the task's mask when it was assigned */
 };
 
 struct {
@@ -411,23 +400,15 @@ struct {
     __type(value, struct rt_task_assignment);
 } rt_task_assignments SEC(".maps");
 
-static __always_inline void cpuset_ensure_entry(__u64 cgid) {
-    struct cpuset_bits zero = {};
-    bpf_map_update_elem(&cpuset_map, &cgid, &zero, BPF_NOEXIST);
-}
-
 static __always_inline void mask_set_cpu(struct cpuset_bits *st, __u32 cpu) {
     __u32 w = cpu >> 6;  // cpu / 64
     __u32 bit = cpu & 63;   // cpu % 64
     if (w >= MASK_WORDS) return;
 
-    __u64 new_bit = (1ull << bit);
-    __u64 *slot = &st->mask[w];
-
-    __sync_fetch_and_or(slot, new_bit);
+    st->mask[w] |= 1ull << bit;
 }
 
-static __always_inline bool mask_test_cpu(struct cpuset_bits *st, __u32 cpu) 
+static __always_inline bool mask_test_cpu(struct cpuset_bits *st, __u32 cpu)
 {
     __u32 w = cpu >> 6;  // cpu / 64
     __u32 bit = cpu & 63;   // cpu % 64
@@ -440,37 +421,16 @@ static __always_inline bool mask_test_cpu(struct cpuset_bits *st, __u32 cpu)
 
     return (word >> bit) & 1ull;
 }
-struct refresh_cgrp_cpuset_ctx {
-    const struct cpumask *src;
-    struct cpuset_bits *st;
-};
 
-static long refresh_cgrp_cpuset_cb(u32 cpu, void *data)
+/* sets p's CPUs in the zeroed st */
+static __always_inline void snapshot_task_mask(const struct task_struct *p,
+                                               struct cpuset_bits *st)
 {
-    struct refresh_cgrp_cpuset_ctx *ctx = data;
+    u32 cpu;
 
-    if (cpu >= nr_cpus)
-        return 1;
-
-    if (bpf_cpumask_test_cpu((s32)cpu, ctx->src))
-        mask_set_cpu(ctx->st, cpu);
-
-    return 0;
-}
-
-static __always_inline void refresh_cgrp_cpuset(__u64 cgid, const struct task_struct *p)
-{
-    struct cpuset_bits *st = bpf_map_lookup_elem(&cpuset_map, &cgid);
-    if (!st) return;
-
-    __builtin_memset(st->mask, 0, sizeof(st->mask));
-
-    struct refresh_cgrp_cpuset_ctx ctx = {
-        .src = (const struct cpumask *)p->cpus_ptr,
-        .st = st,
-    };
-
-    bpf_loop(CPU_MASK_BITS, refresh_cgrp_cpuset_cb, &ctx, 0);
+    bpf_for(cpu, 0, nr_cpus)
+        if (bpf_cpumask_test_cpu(cpu, p->cpus_ptr))
+            mask_set_cpu(st, cpu);
     st->init = 1;
 }
 
@@ -527,67 +487,27 @@ static bool assignment_cpuset_allows(struct cpuset_bits *st, u32 cpu)
     return mask_test_cpu(st, cpu);
 }
 
-struct least_assigned_cpu_ctx {
-    struct cpuset_bits *st;
-    u32 best_cpu;
-    u64 best_count;
-};
-
-static long least_assigned_cpu_cb(u32 cpu, void *data)
-{
-    struct least_assigned_cpu_ctx *ctx = data;
-    struct cpu_ctx *cpuc;
-
-    if (cpu >= nr_cpus)
-        return 1;
-
-    if (!assignment_cpuset_allows(ctx->st, cpu))
-        return 0;
-
-    cpuc = bpf_map_lookup_elem(&cpu_ctx, &cpu);
-    u64 count = cpuc ? __sync_fetch_and_add(&cpuc->rt_assigned_cnt, 0) : ~0ULL;
-
-    if (count < ctx->best_count) {
-        ctx->best_count = count;
-        ctx->best_cpu = cpu;
-        if (!count)
-            return 1;
-    }
-
-    return 0;
-}
-
 static __always_inline u32 least_assigned_cpu_in_cpuset(struct cpuset_bits *st)
 {
-    struct least_assigned_cpu_ctx ctx = {
-        .st = st,
-        .best_cpu = nr_cpus,
-        .best_count = ~0ULL,
-    };
+    u32 cpu, best_cpu = nr_cpus;
+    u64 best_count = ~0ULL;
 
-    bpf_loop(CPU_MASK_BITS, least_assigned_cpu_cb, &ctx, 0);
+    bpf_for(cpu, 0, nr_cpus) {
+        u64 count;
 
-    return ctx.best_cpu;
-}
+        if (!assignment_cpuset_allows(st, cpu))
+            continue;
 
-struct find_first_allowed_cpu_ctx {
-    const struct cpumask *allowed;
-    u32 best_cpu;
-};
-
-static long find_first_allowed_cpu_cb(u32 cpu, void *data)
-{
-    struct find_first_allowed_cpu_ctx *ctx = data;
-
-    if (cpu >= nr_cpus)
-        return 1;
-
-    if (bpf_cpumask_test_cpu((s32)cpu, ctx->allowed)) {
-        ctx->best_cpu = cpu;
-        return 1;
+        count = rt_assigned_count(cpu);
+        if (count < best_count) {
+            best_count = count;
+            best_cpu = cpu;
+            if (!count)
+                break;
+        }
     }
 
-    return 0;
+    return best_cpu;
 }
 
 struct rt_balance_ctx {
@@ -666,7 +586,7 @@ static __attribute__((noinline)) void balance_rt_assignments(void)
 #endif
 }
 
-/* CPUSET TRACKING END */
+/* RT CPU ASSIGNMENT END */
 
 // DUMPING UTILITIES START
 
@@ -1661,17 +1581,6 @@ static void cgrp_enqueued(struct cgroup *cgrp, struct cgrp_ctx *cgc)
 
 /* CPUSET ASSIGNMENT START */
 
-static u32 find_first_allowed_cpu(const struct cpumask *allowed)
-{
-    struct find_first_allowed_cpu_ctx ctx = {
-        .allowed = allowed,
-        .best_cpu = nr_cpus,
-    };
-
-    bpf_loop(CPU_MASK_BITS, find_first_allowed_cpu_cb, &ctx, 0);
-    return ctx.best_cpu;
-}
-
 static u32 assign_rt_cpu(struct task_struct *p,
                                          struct cgroup *cgrp,
                                          struct task_ctx *taskc,
@@ -1679,9 +1588,9 @@ static u32 assign_rt_cpu(struct task_struct *p,
 {
     u32 pid = (__u32)p->pid;
     u64 cgid;
-    struct cpuset_bits *st;
     struct rt_task_assignment *old_asn;
     struct rt_task_assignment new_asn = {};
+    struct cpuset_bits *st = &new_asn.cpuset;
     u32 old_cpu = nr_cpus;
     u32 new_cpu;
 
@@ -1689,11 +1598,8 @@ static u32 assign_rt_cpu(struct task_struct *p,
         return nr_cpus;
 
     cgid = cgrp->kn->id;
-    refresh_cgrp_cpuset(cgid, p);
 
-    st = bpf_map_lookup_elem(&cpuset_map, &cgid);
-    if (!st || !st->init)
-        return find_first_allowed_cpu((const struct cpumask *)p->cpus_ptr);
+    snapshot_task_mask(p, st);
 
     old_asn = bpf_map_lookup_elem(&rt_task_assignments, &pid);
     if (old_asn) {
@@ -1710,7 +1616,7 @@ static u32 assign_rt_cpu(struct task_struct *p,
 
     new_cpu = least_assigned_cpu_in_cpuset(st);
     if (new_cpu >= nr_cpus)
-        new_cpu = find_first_allowed_cpu((const struct cpumask *)p->cpus_ptr);
+        new_cpu = bpf_cpumask_first(p->cpus_ptr);
 
     if (new_cpu >= nr_cpus)
         return nr_cpus;
@@ -1723,7 +1629,6 @@ static u32 assign_rt_cpu(struct task_struct *p,
 
     new_asn.cpu = new_cpu;
     new_asn.cgid = cgid;
-    new_asn.cpuset = *st;
 
     bpf_map_update_elem(&rt_task_assignments, &pid, &new_asn, BPF_ANY);
     taskc->rt_cpu = new_cpu;
@@ -1748,7 +1653,7 @@ static u32 get_or_assign_rt_cpu(struct task_struct *p,
     if (!taskc)
     {
         scx_bpf_error("get_or_assign_rt_cpu:: taskc is NULL");
-        return find_first_allowed_cpu(allowed);
+        return bpf_cpumask_first(allowed);
     }
 
     asn = bpf_map_lookup_elem(&rt_task_assignments, &pid);
@@ -3108,7 +3013,7 @@ static bool try_pick_next_cgroup(u64 *cgidp, struct bpf_rb_root *cgv_tree, s32 c
     /* Only unrestricted background tasks enter a per-cgroup DSQ.
      * A sibling's affinity is not a valid filter for the whole queue.
      * move_to_local checks each task's current mask before migration.
-     * RT placement still takes its own mask snapshot in assign_rt_cpu().
+     * RT placement uses each task's mask too (assign_rt_cpu()).
      */
     enum cpu_runcls cls = cpu_cls(cpu, 0);
     if ( cls == CPU_RT )
@@ -3308,11 +3213,8 @@ void BPF_STRUCT_OPS(dispatch, s32 cpu, struct task_struct *prev)
             if (owner_cgrp)
                 bpf_cgroup_release(owner_cgrp);
 
-            // AFFINITY CHECK
-            struct cpuset_bits *st =
-                bpf_map_lookup_elem(&cpuset_map, &cgid_to_pull);
-            if (true || (st && st->init &&
-                         mask_test_cpu(st, dst_cpu))) {
+            /* dst_cpu is in the owner's mask (checked above) */
+            {
                 struct bpf_iter_scx_dsq it;
                 struct task_struct *queued;
                 u64 src_dsq = cgid_to_pull;
@@ -3361,9 +3263,6 @@ void BPF_STRUCT_OPS(dispatch, s32 cpu, struct task_struct *prev)
                 log("\tdispatch bypass: finished scanning for pid %u on cpu %d dst cpu %u (cgid %llu)",
                     2, pid_to_pull, cpu, dst_cpu, cgid_to_pull);
                 bpf_iter_scx_dsq_destroy(&it);
-            } else {
-                log("\tdispatch bypass: affinity rejected pid %u on dst cpu %u",
-                    2, pid_to_pull, dst_cpu);
             }
 
             bpf_task_release(owner_task);
@@ -3622,8 +3521,6 @@ int BPF_STRUCT_OPS_SLEEPABLE(cgroup_init, struct cgroup *cgrp,
     cgc->weight = args->weight;
     cgc->hweight = HWEIGHT_ONE;
     cgc->rt_class = is_cgroup_rt(cgrp) ? 1 : 0;
-
-    cpuset_ensure_entry( cgid );
 
     cgv_node = bpf_obj_new(struct cgv_node);
     if (!cgv_node) {
