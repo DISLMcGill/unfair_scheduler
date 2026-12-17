@@ -2093,10 +2093,8 @@ static void set_bypassed_at(struct task_struct *p, struct task_ctx *taskc)
 }
 
 #if PIN_TASKS && !LOCK_HINTING && !DEBUG
-/* When no other foreground task is queued, an idle CPU and a CPU
- * running background work both take the same preempting local enqueue.
- * Claim the first RT slot atomically. Contention still uses RT vtime.
- */
+/* A valid assignment already identifies the destination. Claim a slot
+ * once and use the prior occupancy to decide whether to compare vtime. */
 static __always_inline s32 try_wake_assigned_rt(struct task_struct *p,
                                                struct task_ctx *taskc)
 {
@@ -2117,16 +2115,30 @@ static __always_inline s32 try_wake_assigned_rt(struct task_struct *p,
         return -1;
 
     target = find_cpu_ctx(cpu);
-    if (!target || __sync_val_compare_and_swap(&target->rt_cnt, 0, 1))
+    if (!target)
         return -1;
+
+    u64 flags = SCX_ENQ_CPU_SELECTED;
+    u64 previous = __sync_fetch_and_add(&target->rt_cnt, 1);
+    if (!previous)
+        flags |= SCX_ENQ_HEAD | SCX_ENQ_PREEMPT;
+#if RT_VTIME
+    else if (time_before(p->scx.dsq_vtime, target->rt_vtime_now)) {
+        /* Respect service debt but only interrupt for the first waiter.
+         * Further arrivals can otherwise repeatedly cut off a short run. */
+        flags |= SCX_ENQ_HEAD;
+        if (previous == 1)
+            flags |= SCX_ENQ_PREEMPT;
+    }
+#endif
 #if RT_ACTIVE_CHECK
     target->rt_active = 1;
 #endif
     taskc->rt_cpu = cpu;
     taskc->cur_cpu = cpu;
+    taskc->sel_cpu = nr_cpus;
     stat_inc(STAT_DIRECT_RT);
-    scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, task_slice_ns,
-                       SCX_ENQ_CPU_SELECTED | SCX_ENQ_HEAD | SCX_ENQ_PREEMPT);
+    scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, task_slice_ns, flags);
     return cpu;
 }
 #endif
