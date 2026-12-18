@@ -1,6 +1,8 @@
 # See https://github.com/sched-ext/scx/wiki
 LOADER_NAME := scx_weightedcg
 SCHED_NAME := $(LOADER_NAME).bpf
+# local headers, vmlinux.h included; the skeleton is generated
+HEADERS = $(filter-out $(SCHED_NAME).skel.h,$(wildcard *.h))
 
 # Kernel version
 KVER=$(shell uname -r)
@@ -28,13 +30,19 @@ NUMA_LIBS     = $(shell $(PKGCONF) --libs   numa)
 
 all: build stop loader start_loader
 
-build: $(SCHED_NAME).c
+build: $(SCHED_NAME).skel.h
+
+$(SCHED_NAME).o: $(SCHED_NAME).c $(HEADERS)
 	clang $(BPF_CFLAGS) -target bpf \
 	  -I . \
 	  -I $(KERNEL_SRC_DIR)/tools/sched_ext/include \
 	  -I $(KERNEL_SRC_DIR)/tools/sched_ext/include/bpf-compat \
 	  -c $(SCHED_NAME).c -o $(SCHED_NAME).o
+
+$(SCHED_NAME).skel.h: $(SCHED_NAME).o
 	$(BPFTOOL) gen skeleton $(SCHED_NAME).o > $(SCHED_NAME).skel.h
+
+.DELETE_ON_ERROR:
 
 vmlinux:
 	$(BPFTOOL) btf dump file /sys/kernel/btf/vmlinux format c > vmlinux.h
@@ -60,7 +68,7 @@ state:
 # Build the userspace loader; depends on the generated skeleton header
 loader: $(LOADER_NAME)
 
-$(LOADER_NAME): $(SCHED_NAME).skel.h
+$(LOADER_NAME): $(LOADER_NAME).c $(SCHED_NAME).skel.h $(HEADERS)
 	$(CC) $(CFLAGS) $(LIBBPF_CFLAGS) $(NUMA_CFLAGS) \
 	  -I . \
 	  -I /usr/include/bpf \
@@ -68,7 +76,7 @@ $(LOADER_NAME): $(SCHED_NAME).skel.h
 	  $(LOADER_NAME).c -o $(LOADER_NAME) $(LIBBPF_LIBS) $(NUMA_LIBS)
 
 # Start your scheduler via the loader (keeps the process alive)
-start_loader: loader
+start_loader: loader stop
 	#./clear_traces.sh
 	sudo ./$(LOADER_NAME)
 
