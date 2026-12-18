@@ -1577,7 +1577,7 @@ static void cgrp_cap_budget(struct cgv_node *cgv_node, struct cgrp_ctx *cgc)
     * and thus can't be updated and repositioned. Instead, we collect the
     * vtime deltas separately and apply it asynchronously here.
     */
-    delta = __sync_fetch_and_sub(&cgc->cvtime_delta, cgc->cvtime_delta);
+    delta = __sync_fetch_and_and(&cgc->cvtime_delta, 0);
     cvtime = cgv_node->cvtime + delta;
 
     /*
@@ -2881,7 +2881,8 @@ void BPF_STRUCT_OPS(stopping, struct task_struct *p, bool runnable)
 	if (cgc && taskc->bypassed_at)
     {
 		__sync_fetch_and_add(&cgc->cvtime_delta,
-				     p->se.sum_exec_runtime - taskc->bypassed_at);
+				     (p->se.sum_exec_runtime - taskc->bypassed_at) *
+				     HWEIGHT_ONE / (cgc->hweight ?: 1));
 		taskc->bypassed_at = 0;
 	}
 
@@ -3431,10 +3432,18 @@ void BPF_STRUCT_OPS(dispatch, s32 cpu, struct task_struct *prev)
 
     cgc = bpf_cgrp_storage_get(&cgrp_ctx, cgrp, 0, 0);
     if (cgc) {
+		s64 delta = now - cpuc->cur_bk_at - cgrp_slice_ns;
+
 		bpf_spin_lock(&cgv_tree_lock);
-		__sync_fetch_and_add(&cgc->cvtime_delta,
-				     (cpuc->cur_bk_at + cgrp_slice_ns - now) *
-				     HWEIGHT_ONE / (cgc->hweight ?: 1));
+		/* keep the dividends positive, BPF division is unsigned */
+		if (delta >= 0)
+			__sync_fetch_and_add(&cgc->cvtime_delta,
+					     (u64)delta * HWEIGHT_ONE /
+					     (cgc->hweight ?: 1));
+		else
+			__sync_fetch_and_sub(&cgc->cvtime_delta,
+					     (u64)-delta * HWEIGHT_ONE /
+					     (cgc->hweight ?: 1));
 		bpf_spin_unlock(&cgv_tree_lock);
     } else {
         stat_inc(STAT_CNS_GONE);
