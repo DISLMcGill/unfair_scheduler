@@ -3657,7 +3657,7 @@ void BPF_STRUCT_OPS(cgroup_move, struct task_struct *p,
 
     was_rt = task_base_rt_class(p, from_cgc->rt_class);
 
-    delta = time_delta(p->scx.dsq_vtime, from_cgc->tvtime_now);
+    delta = (s64)(p->scx.dsq_vtime - from_cgc->tvtime_now);
     p->scx.dsq_vtime = to_cgc->tvtime_now + delta;
 
     struct task_ctx *taskc = bpf_task_storage_get(&task_ctx, p, 0, 0);
