@@ -295,6 +295,7 @@ restart:
 
 	SCX_OPS_LOAD(skel, weightedcg_ops, scx_weightedcg_bpf, uei);
 	link = SCX_OPS_ATTACH(skel, weightedcg_ops, scx_weightedcg_bpf);
+	skel->bss->attached = true;
 #if LOCK_HINTING
 	if (pin_postgres_rb(skel)) {
 		bpf_link__destroy(link);

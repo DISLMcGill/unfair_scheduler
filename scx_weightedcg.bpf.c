@@ -51,6 +51,16 @@ u64 fallback_vtime_now;
 
 UEI_DEFINE(uei);
 
+bool attached;	/* set by the loader once the scheduler is enabled */
+
+/*
+ * Report a failed init_task() or cgroup_init() with scx_bpf_error(), but only while loading.
+ * While loading, the message names the failing step (the load fails either way). Once attached,
+ * scx_bpf_error() would eject the scheduler; returning the error is enough: only the new task
+ * or cgroup fails, and the scheduler stays loaded.
+ */
+#define init_error(fmt, args...) do { if (!attached) scx_bpf_error(fmt, ##args); } while (0)
+
 struct {
     __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
     __type(key, u32);
@@ -1436,8 +1446,9 @@ static long pg_rb_cb(const struct bpf_dynptr *dynptr, void *ctx)
         if (!existing_owner || *existing_owner != owner_pid) {
             if (existing_owner && *existing_owner)
                 pi_finish_waiter(waiter_pid);
-            bpf_map_update_elem(&pi_waiter_owner_map, &waiter_pid,
-                                &owner_pid, BPF_ANY);
+            if (bpf_map_update_elem(&pi_waiter_owner_map, &waiter_pid,
+                                    &owner_pid, BPF_ANY))
+                goto release;	/* no boost without the entry that ends it */
             pi_set_task_rt(owner_ctx, owner_pid);
         }
 
@@ -2753,6 +2764,8 @@ void BPF_STRUCT_OPS(running, struct task_struct *p)
 #if DEBUG || SHARED_FOREGROUND
         taskc->run_start_exec_ns = p->se.sum_exec_runtime;
 #endif
+    } else {
+        scx_bpf_error("running: task_ctx lookup failed for pid %d", p->pid);
     }
 
     log("\trunning cpu=%d: pid %d comm %s (cur_cgid <= %llu, slice=%llu)", (cgc ? 2 : 0), cpu, p->pid, p->comm, cgid, p->scx.slice);
@@ -2924,6 +2937,8 @@ void BPF_STRUCT_OPS(dequeue, struct task_struct *p, u64 deq_flags)
     if (taskc) {
         taskc->fallback_weighted = 0;
         taskc->fallback_slice_ns = 0;
+    } else {
+        scx_bpf_error("dequeue: task_ctx lookup failed for pid %d", p->pid);
     }
 #endif
 
@@ -2951,6 +2966,8 @@ void BPF_STRUCT_OPS(quiescent, struct task_struct *p, u64 deq_flags)
     if ( cgc )
     {
         struct task_ctx *taskc = bpf_task_storage_get(&task_ctx, p, 0, 0);
+        if (!taskc)
+            scx_bpf_error("quiescent: task_ctx lookup failed for pid %d", p->pid);
         decrement_enq_count( taskc, cgc, cgrp->kn->id );
 #if LOCAL_PARTITIONS
         leave_partition(taskc);
@@ -3502,8 +3519,10 @@ s32 BPF_STRUCT_OPS(init_task, struct task_struct *p,
     */
     taskc = bpf_task_storage_get(&task_ctx, p, 0,
                     BPF_LOCAL_STORAGE_GET_F_CREATE);
-    if (!taskc)
+    if (!taskc) {
+        init_error("init_task: task_ctx allocation failed for pid %d", p->pid);
         return -ENOMEM;
+    }
 
     taskc->cnt_at           = CNT_NONE;
     taskc->sel_cpu          = nr_cpus;
@@ -3561,12 +3580,15 @@ int BPF_STRUCT_OPS_SLEEPABLE(cgroup_init, struct cgroup *cgrp,
     * unlikely case that it breaks.
     */
     ret = scx_bpf_create_dsq(cgid, -1);
-    if (ret)
+    if (ret) {
+        init_error("cgroup_init: scx_bpf_create_dsq() failed (%d) for cgroup %llu", ret, cgid);
         return ret;
+    }
 
     cgc = bpf_cgrp_storage_get(&cgrp_ctx, cgrp, 0,
                 BPF_LOCAL_STORAGE_GET_F_CREATE);
     if (!cgc) {
+        init_error("cgroup_init: cgrp_ctx allocation failed for cgroup %llu", cgid);
         ret = -ENOMEM;
         goto err_destroy_dsq;
     }
@@ -3577,6 +3599,7 @@ int BPF_STRUCT_OPS_SLEEPABLE(cgroup_init, struct cgroup *cgrp,
 
     cgv_node = bpf_obj_new(struct cgv_node);
     if (!cgv_node) {
+        init_error("cgroup_init: cgv_node allocation failed for cgroup %llu", cgid);
         ret = -ENOMEM;
         goto err_destroy_dsq;
     }
@@ -3669,15 +3692,21 @@ void BPF_STRUCT_OPS(cgroup_move, struct task_struct *p,
 
 s32 BPF_STRUCT_OPS_SLEEPABLE(init)
 {
+    int ret;
 #if LOCAL_PARTITIONS
     int i;
     for (i = 0; i < FALLBACK_PARTS; i++) {
-        int ret = scx_bpf_create_dsq(fallback_id(i), -1);
-        if (ret)
+        ret = scx_bpf_create_dsq(fallback_id(i), -1);
+        if (ret) {
+            scx_bpf_error("init: scx_bpf_create_dsq(%llu) failed (%d)", fallback_id(i), ret);
             return ret;
+        }
     }
 #endif
-    return scx_bpf_create_dsq(FALLBACK_DSQ, -1);
+    ret = scx_bpf_create_dsq(FALLBACK_DSQ, -1);
+    if (ret)
+        scx_bpf_error("init: scx_bpf_create_dsq(FALLBACK_DSQ) failed (%d)", ret);
+    return ret;
 }
 
 void BPF_STRUCT_OPS(ufs_exit, struct scx_exit_info *ei)
