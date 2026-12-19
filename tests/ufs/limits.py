@@ -25,6 +25,9 @@ def env_int(name, default):
     return int(os.environ.get(name, default))
 
 
+# An RCU grace period under RT saturation on every CPU: measured 0.04-0.08 s in a VM.
+KTHREAD_WAIT_S = 2.0 if VM else 1.0
+
 # The loader prints statistics every 2 s; under saturation at least this share
 # of the expected blocks must arrive.
 LOADER_BLOCKS = 0.6

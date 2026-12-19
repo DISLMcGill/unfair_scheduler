@@ -1,7 +1,10 @@
 """Regression tests for fixed scheduler bugs: each test failed (most by
 ejecting the scheduler) before its fix."""
 
+import ctypes
+import platform
 import subprocess
+import threading
 import time
 
 import pytest
@@ -25,6 +28,42 @@ def test_cgroup_churn(scheduler, layout):
         cg.remove()
         if i % 10 == 9 or i == n - 1:
             scheduler.assert_healthy(f"after {i + 1} cgroups")
+
+
+# membarrier(MEMBARRIER_CMD_GLOBAL) returns only after an RCU grace period (synchronize_rcu()).
+# A grace period ends only when the RCU kthreads have run, so the time of the call shows whether
+# kernel threads get CPU time under RT saturation.
+SYS_MEMBARRIER = {"x86_64": 324, "aarch64": 283}
+MEMBARRIER_CMD_QUERY, MEMBARRIER_CMD_GLOBAL = 0, 1
+
+
+@pytest.mark.quick
+def test_kthreads_run_under_rt_saturation(scheduler, layout, record_property):
+    """An RCU grace period, which needs the RCU kthreads, ends while RT busy
+    loops saturate every CPU. With kernel threads in the BK tier, it waited for
+    the end of the saturation; after 21 s RCU reported a stall."""
+    nr = SYS_MEMBARRIER.get(platform.machine())
+    if nr is None:
+        skip(f"no membarrier syscall number for {platform.machine()}")
+    libc = ctypes.CDLL(None, use_errno=True)
+    cmds = libc.syscall(nr, MEMBARRIER_CMD_QUERY, 0, 0)
+    if cmds < 0 or not cmds & MEMBARRIER_CMD_GLOBAL:
+        skip("membarrier(MEMBARRIER_CMD_GLOBAL) not available (nohz_full?)")
+    done = threading.Event()
+
+    def grace_period():
+        libc.syscall(nr, MEMBARRIER_CMD_GLOBAL, 0, 0)
+        done.set()
+
+    with busy_loops(layout.hw, nproc()):
+        time.sleep(0.5)
+        t0 = time.monotonic()
+        # a thread: synchronize_rcu() cannot be interrupted, and returns once the loops stop
+        threading.Thread(target=grace_period, daemon=True).start()
+        ok = done.wait(limits.KTHREAD_WAIT_S)
+        waited = time.monotonic() - t0
+    record_property("grace_period_s", round(waited, 3))
+    assert ok, f"no RCU grace period in {waited:.1f}s of RT saturation: kernel threads starve"
 
 
 @pytest.mark.long

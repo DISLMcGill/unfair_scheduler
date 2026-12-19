@@ -722,14 +722,17 @@ static __always_inline bool is_cgroup_rt(struct cgroup *cgrp)
     return str_contains_rt_cgroup_name(par);
 }
 
-/*
- * The loader is RT too: it must keep printing statistics while RT tasks
- * saturate the CPUs.
- */
+/* kernel threads are RT, or RT tasks starve the RCU and sched_ext watchdog kthreads */
+static __always_inline bool is_kthread(const struct task_struct *p)
+{
+    return p->flags & PF_KTHREAD;
+}
+
+/* the class without PI promotion: RT cgroup, kernel thread, or the loader */
 static __always_inline u8 task_base_rt_class(const struct task_struct *p,
                                              u8 cgrp_rt_class)
 {
-    if (cgrp_rt_class)
+    if (cgrp_rt_class || is_kthread(p))
         return 1;
     return loader_tgid && (u32)p->tgid == loader_tgid;
 }
@@ -2142,6 +2145,52 @@ static __always_inline bool reuse_worker_cpu(struct task_struct *p, u32 last,
 }
 #endif
 
+/* kernel threads skip the RT CPU assignment and run on their own CPU's local DSQ */
+static __always_inline s32 kthread_select_cpu(struct task_struct *p,
+                                              struct task_ctx *taskc,
+                                              s32 prev_cpu, u64 wake_flags)
+{
+    bool is_idle = false;
+    s32 cpu;
+
+#if LOCAL_PARTITIONS
+    u32 last = taskc->last_cpu;
+
+    if (reuse_worker_cpu(p, last, prev_cpu)) {
+        cpu = last;
+        is_idle = true;
+    } else
+#endif
+        cpu = scx_bpf_select_cpu_dfl(p, prev_cpu, wake_flags, &is_idle);
+
+    if (is_idle) {
+        stat_inc(STAT_ENQ_KTHREAD);
+        scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, task_slice_ns, 0);
+    }
+    return cpu;
+}
+
+/*
+ * A woken kernel thread preempts whatever runs, RT tasks included. A requeued one (its slice
+ * ended) preempts only BK work; on an RT CPU it queues behind the RT tasks, so it cannot keep
+ * pushing them aside.
+ */
+static __always_inline void kthread_enqueue(struct task_struct *p,
+                                            struct task_ctx *taskc,
+                                            u64 enq_flags)
+{
+    s32 cpu = scx_bpf_task_cpu(p);
+
+    stat_inc(STAT_ENQ_KTHREAD);
+#if WEIGHTED_FALLBACK_DSQ
+    taskc->fallback_weighted = 0;
+#endif
+    if ((enq_flags & SCX_ENQ_WAKEUP) || cpu_cls((u32)cpu, p->pid) == CPU_BK)
+        enq_flags |= SCX_ENQ_HEAD | SCX_ENQ_PREEMPT;
+
+    scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, task_slice_ns, enq_flags);
+}
+
 s32 BPF_STRUCT_OPS(select_cpu, struct task_struct *p, s32 prev_cpu, u64 wake_flags)
 {
     bool is_idle = false;
@@ -2151,6 +2200,9 @@ s32 BPF_STRUCT_OPS(select_cpu, struct task_struct *p, s32 prev_cpu, u64 wake_fla
         scx_bpf_error("task_ctx lookup failed");
         return prev_cpu;
     }
+
+    if (is_kthread(p))
+        return kthread_select_cpu(p, taskc, prev_cpu, wake_flags);
 
 #if PIN_TASKS && !LOCK_HINTING && !DEBUG
     s32 assigned = try_wake_assigned_rt(p, taskc);
@@ -2391,6 +2443,11 @@ void BPF_STRUCT_OPS(enqueue, struct task_struct *p, u64 enq_flags)
     /* requeued before it ran (affinity, nice, policy, cpuset change): take back its count */
     cnt_release(taskc, p->pid, 0);
 
+    if (is_kthread(p)) {
+        kthread_enqueue(p, taskc, enq_flags);
+        return;
+    }
+
     cgrp = scx_bpf_task_cgroup(p);
 
     cgc = find_cgrp_ctx(cgrp);
@@ -2494,78 +2551,44 @@ void BPF_STRUCT_OPS(enqueue, struct task_struct *p, u64 enq_flags)
             u32 cpu = bpf_get_smp_processor_id();
             struct cpu_ctx *cpuc = find_cpu_ctx(cpu);
 
-            /*
-             * The global dq is deprioritized as we don't want to let tasks
-             * to boost themselves by constraining its cpumask. The
-             * deprioritization is rather severe, so let's not apply that to
-             * per-cpu kernel threads. This is ham-fisted. We probably wanna
-             * implement per-cgroup fallback dq's instead so that we have
-             * more control over when tasks with custom cpumask get issued.
-             */
-            //
-            //if (p->nr_cpus_allowed == 1) {
-            //if (p->nr_cpus_allowed == 1 && (p->flags & PF_WQ_WORKER)) {
-            if (p->nr_cpus_allowed == 1 && (p->flags & PF_KTHREAD)) {
-                stat_inc(STAT_LOCAL);
-#if WEIGHTED_FALLBACK_DSQ
-                taskc->fallback_weighted = 0;
-#endif
-#if SHARED_FOREGROUND
-                /* An urgent bound worker may complete I/O for a sleeping
-                 * peer. On a shared foreground CPU it cannot wait out a
-                 * full compute slice or execute on another CPU. */
-                if ((enq_flags & SCX_ENQ_WAKEUP) && (p->flags & PF_WQ_WORKER) &&
-                    p->scx.weight > 100) {
-                    struct cpu_ctx *target = find_cpu_ctx(scx_bpf_task_cpu(p));
-
-                    if (target && target->rt_assigned_cnt > 1)
-                        enq_flags |= SCX_ENQ_PREEMPT;
-                }
-#endif
-                scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, SCX_SLICE_DFL,
-                    enq_flags);
-            } else
-            {
-
             log("\tenqueue: RT active and weight < 100, skipping global enqueue for pid %d", 2, p->pid);
 
 #if WEIGHTED_FALLBACK_DSQ
-                u64 tvtime = p->scx.dsq_vtime;
-                #if RT_ACTIVE_CHECK
-                u64 slice = cpuc && cpu_rt_active(cpuc) ? BK_ACTIVE_SLICE_NS : task_slice_ns;
-                #else
-                u64 slice = task_slice_ns;
-                #endif
+            u64 tvtime = p->scx.dsq_vtime;
+            #if RT_ACTIVE_CHECK
+            u64 slice = cpuc && cpu_rt_active(cpuc) ? BK_ACTIVE_SLICE_NS : task_slice_ns;
+            #else
+            u64 slice = task_slice_ns;
+            #endif
 
-                stat_inc(STAT_GLOBAL);
-                cgrp_refresh_hweight(cgrp, cgc);
+            stat_inc(STAT_GLOBAL);
+            cgrp_refresh_hweight(cgrp, cgc);
 
-                if (time_before(tvtime, fallback_vtime_now - task_slice_ns))
-                    tvtime = fallback_vtime_now - task_slice_ns;
+            if (time_before(tvtime, fallback_vtime_now - task_slice_ns))
+                tvtime = fallback_vtime_now - task_slice_ns;
 
-                taskc->fallback_weighted = 1;
-                taskc->fallback_slice_ns = slice;
-                u64 dsq = FALLBACK_DSQ;
+            taskc->fallback_weighted = 1;
+            taskc->fallback_slice_ns = slice;
+            u64 dsq = FALLBACK_DSQ;
 #if LOCAL_PARTITIONS
-                /* A wake can be handled on a remote waker. Partition only
-                 * a local short-slice requeue under foreground contention.
-                 * Track competing groups even if ineligible themselves. */
-                bool local = cpuc && cpuc->rt_assigned_cnt &&
-                             slice == BK_ACTIVE_SLICE_NS &&
-                             !(enq_flags & SCX_ENQ_WAKEUP) &&
-                             p->nr_cpus_allowed > 1 &&
-                             cgc->nr_runnable <= p->nr_cpus_allowed &&
-                             scx_bpf_task_cpu(p) == cpu &&
-                             bpf_cpumask_test_cpu(cpu, p->cpus_ptr);
-                dsq = admission_dsq(taskc, cgid, cgc->weight, cpu, local);
+            /* A wake can be handled on a remote waker. Partition only
+             * a local short-slice requeue under foreground contention.
+             * Track competing groups even if ineligible themselves. */
+            bool local = cpuc && cpuc->rt_assigned_cnt &&
+                         slice == BK_ACTIVE_SLICE_NS &&
+                         !(enq_flags & SCX_ENQ_WAKEUP) &&
+                         p->nr_cpus_allowed > 1 &&
+                         cgc->nr_runnable <= p->nr_cpus_allowed &&
+                         scx_bpf_task_cpu(p) == cpu &&
+                         bpf_cpumask_test_cpu(cpu, p->cpus_ptr);
+            dsq = admission_dsq(taskc, cgid, cgc->weight, cpu, local);
 #endif
-                scx_bpf_dsq_insert_vtime(p, dsq, slice, tvtime, enq_flags);
+            scx_bpf_dsq_insert_vtime(p, dsq, slice, tvtime, enq_flags);
 #else
-                stat_inc(STAT_GLOBAL);
-                scx_bpf_dsq_insert(p, FALLBACK_DSQ, SCX_SLICE_DFL,
-                    enq_flags);
+            stat_inc(STAT_GLOBAL);
+            scx_bpf_dsq_insert(p, FALLBACK_DSQ, SCX_SLICE_DFL,
+                enq_flags);
 #endif
-            }
             goto out_release;
         }
         
@@ -2744,7 +2767,9 @@ void BPF_STRUCT_OPS(running, struct task_struct *p)
         if (counted_cpu(taskc) == nr_cpus)
         {
             cnt_add(taskc, cpuc, cpu, rt_class, p->pid);
-            cnt_dec_pending(cpuc, cpu, p->pid, cgid);
+            /* kthread_enqueue() does not take a pending BK slot */
+            if (!is_kthread(p))
+                cnt_dec_pending(cpuc, cpu, p->pid, cgid);
         }
 
 #if LOCK_HINTING
@@ -2862,7 +2887,8 @@ void BPF_STRUCT_OPS(stopping, struct task_struct *p, bool runnable)
 #endif
 
 #if RT_VTIME
-    if (cpuc && rt_class)
+    /* kthreads are not ordered by RT vtime, don't let them advance it */
+    if (cpuc && rt_class && !is_kthread(p))
     {
         u64 v = p->scx.dsq_vtime;
         u64 cur = __sync_fetch_and_add(&cpuc->rt_vtime_now, 0);
