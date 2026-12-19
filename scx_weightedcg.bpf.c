@@ -95,9 +95,6 @@ struct cpu_ctx {
 
     u32 rt_claim_pid;  // 0 = free, else pid that reserved this cpu for RT
     u64 rt_assigned_cnt; // stable RT task assignments targeting this CPU
-    #if RT_ACTIVE_CHECK
-    u32 rt_active;     // 1 once an RT task has been assigned to this CPU
-    #endif
 
 #if DEBUG
     u64  first_move_ts;         // when we successfully moved that DSQ to local
@@ -312,9 +309,6 @@ static __always_inline u64 cnt_inc(struct cpu_ctx *cpuc, u32 cpu, s32 pid, bool 
     if (!cpuc) return 0;
     if (is_rt) {
         old = __sync_fetch_and_add(&cpuc->rt_cnt, 1);
-        #if RT_ACTIVE_CHECK
-        cpuc->rt_active = 1;
-        #endif
     }
     else       old = __sync_fetch_and_add(&cpuc->bk_cnt, 1);
     return old;
@@ -360,13 +354,6 @@ static __always_inline void cnt_dec(struct cpu_ctx *cpuc, bool is_rt, u32 cpu, s
 
         scx_bpf_error("cnt underflow for cpu %u for pid %d (rt=%u)", cpu, pid, (u32)is_rt);
     }
-    #if RT_ACTIVE_CHECK
-    // TODO: Evaluate the impact of keeping this check
-    // else if (old == 1 && cpuc->rt_active)
-    // {
-    //     cpuc->rt_active = 0;
-    // }
-    #endif
 }
 
 enum cpu_runcls { CPU_IDLING = 0, CPU_BK, CPU_RT };
@@ -462,6 +449,12 @@ static __always_inline u64 rt_assigned_count(u32 cpu)
         return ~0ULL;
 
     return __sync_fetch_and_add(&cpuc->rt_assigned_cnt, 0);
+}
+
+/* an RT task is assigned to this CPU */
+static __always_inline bool cpu_rt_active(struct cpu_ctx *cpuc)
+{
+    return READ_ONCE(cpuc->rt_assigned_cnt);
 }
 
 static __always_inline void rt_assigned_count_inc(u32 cpu)
@@ -2539,7 +2532,7 @@ void BPF_STRUCT_OPS(enqueue, struct task_struct *p, u64 enq_flags)
 #if WEIGHTED_FALLBACK_DSQ
                 u64 tvtime = p->scx.dsq_vtime;
                 #if RT_ACTIVE_CHECK
-                u64 slice = cpuc && cpuc->rt_active ? BK_ACTIVE_SLICE_NS : task_slice_ns;
+                u64 slice = cpuc && cpu_rt_active(cpuc) ? BK_ACTIVE_SLICE_NS : task_slice_ns;
                 #else
                 u64 slice = task_slice_ns;
                 #endif
@@ -2783,8 +2776,8 @@ void BPF_STRUCT_OPS(running, struct task_struct *p)
         {
             cgrp_running_stat( cgid, cgc, cpuc );
             #if RT_ACTIVE_CHECK
-            //if ( cpuc && cpuc->rt_active && p->scx.slice > BK_ACTIVE_SLICE_NS )
-            if ( cgc->weight < 100 && cpuc && cpuc->rt_active && p->scx.slice > BK_ACTIVE_SLICE_NS )
+            //if ( cpuc && cpu_rt_active(cpuc) && p->scx.slice > BK_ACTIVE_SLICE_NS )
+            if ( cgc->weight < 100 && cpuc && cpu_rt_active(cpuc) && p->scx.slice > BK_ACTIVE_SLICE_NS )
                 p->scx.slice = BK_ACTIVE_SLICE_NS;
             #endif
         }
@@ -3362,7 +3355,7 @@ void BPF_STRUCT_OPS(dispatch, s32 cpu, struct task_struct *prev)
      * single-shot BK dispatch attempt.
      */
     #if RT_ACTIVE_CHECK
-    if ( cpuc->rt_active )
+    if ( cpu_rt_active(cpuc) )
         goto pick_next_cgroup;
     #endif
 
@@ -3486,7 +3479,7 @@ pick_next_cgroup:
             log("\tdispatch: pick_next_cgroup trying to move BK to local (size %u) on cpu %d", 0, cls_get_bk(), cpu);
 
         #if RT_ACTIVE_CHECK
-        bpf_repeat(cpuc->rt_active ? 2 : CGROUP_MAX_RETRIES) {
+        bpf_repeat(cpu_rt_active(cpuc) ? 2 : CGROUP_MAX_RETRIES) {
         #else
         bpf_repeat(CGROUP_MAX_RETRIES) {
         #endif
