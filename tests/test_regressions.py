@@ -11,6 +11,7 @@ import pytest
 
 from ufs import limits, skip
 from ufs.load import BUSY, Procs, affinity_hopper, busy_loops, nproc, require, stress_ng
+from ufs.measure import Window
 
 
 @pytest.mark.quick
@@ -113,3 +114,18 @@ def test_stress_ng_in_rt(scheduler, layout, artifacts):
     out, _ = p.communicate(timeout=120)
     (artifacts / "stress-ng.log").write_bytes(out)
     scheduler.assert_healthy()
+
+
+@pytest.mark.quick
+def test_lone_bk_task_gets_a_cpu(scheduler, layout, record_property):
+    """A CPU-bound BK task alone on an idle machine gets a whole CPU. Unfixed,
+    its CPU went idle at every slice end (SCX_ENQ_LAST, no kick) and the task
+    waited for an unrelated wakeup: about 0.4 of a CPU."""
+    with busy_loops(layout.bk, 1):
+        time.sleep(1)
+        w = Window(layout.bk)
+        time.sleep(5)
+        (bk,) = w.stop()
+    share = bk / w.elapsed
+    record_property("bk_share", round(share, 3))
+    assert share >= (0.85 if limits.VM else 0.95), f"a lone BK task got {share:.2f} of a CPU"

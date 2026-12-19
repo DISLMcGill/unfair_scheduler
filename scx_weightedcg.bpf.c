@@ -2544,6 +2544,9 @@ void BPF_STRUCT_OPS(enqueue, struct task_struct *p, u64 enq_flags)
     }
     else
     {
+        /* ENQ_LAST: this CPU already picked idle, make it dispatch again */
+        if (enq_flags & SCX_ENQ_LAST)
+            scx_bpf_kick_cpu(bpf_get_smp_processor_id(), SCX_KICK_IDLE);
 
         if (p->nr_cpus_allowed != nr_cpus) {
             set_bypassed_at(p, taskc);
