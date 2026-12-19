@@ -433,8 +433,7 @@ static __always_inline bool mask_test_cpu(struct cpuset_bits *st, __u32 cpu)
     if (w >= MASK_WORDS)
         return false;
 
-    __u64 *slot = &st->mask[w];
-    __u64 word = __sync_fetch_and_add(slot, 0); // atomic read
+    __u64 word = st->mask[w];
 
     return (word >> bit) & 1ull;
 }
