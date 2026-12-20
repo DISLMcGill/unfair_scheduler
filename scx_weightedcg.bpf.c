@@ -1296,12 +1296,13 @@ static __always_inline void pi_boost_dec(struct task_ctx *taskc, s32 pid)
         pi_boost_cnt_dec(cpu, pid);
 }
 
-static __always_inline void pi_set_task_rt(struct task_ctx *taskc, s32 pid)
+/* Returns true if this call boosted the task (its first waiter) */
+static __always_inline bool pi_set_task_rt(struct task_ctx *taskc, s32 pid)
 {
     u32 old;
 
     if (!taskc)
-        return;
+        return false;
 
     old = __sync_fetch_and_add(&taskc->pi_waiter_cnt, 1);
     if (old == 0) {
@@ -1319,6 +1320,20 @@ static __always_inline void pi_set_task_rt(struct task_ctx *taskc, s32 pid)
         }
         stat_inc(STAT_LOCK_HINT_BOOST);
         log("\tpi_set_task_rt: pid %d boosted to RT", 2, pid);
+    }
+    return old == 0;
+}
+
+/* Take @pid off global_pi_board */
+static __always_inline void pi_board_clear(u32 pid)
+{
+#pragma clang loop unroll(full)
+    for (u32 i = 0; i < FCG_MAX_PI_EVENTS; i++) {
+        u32 key = i;
+        u32 *slot = bpf_map_lookup_elem(&global_pi_board, &key);
+
+        if (slot && *slot == pid)
+            __sync_val_compare_and_swap(slot, pid, 0);
     }
 }
 
@@ -1339,6 +1354,7 @@ static __always_inline void pi_clear_task_rt(struct task_ctx *taskc, s32 pid)
         taskc->rt_class = taskc->cgrp_rt_class;
         pi_convert_count(taskc, taskc->cgrp_rt_class);
         pi_boost_dec(taskc, pid);
+        pi_board_clear(pid);
         log("\tpi_clear_task_rt: pid %d restored to class %u",
             2, pid, (u32)taskc->rt_class);
     }
@@ -1395,19 +1411,23 @@ static __always_inline void pi_cleanup_exiting_task(u32 pid,
 
     /* If the task is a waiter, release its contribution to its owner. */
     pi_finish_waiter(pid);
-
-#pragma clang loop unroll(full)
-    for (u32 i = 0; i < FCG_MAX_PI_EVENTS; i++) {
-        u32 key = i;
-        u32 *slot = bpf_map_lookup_elem(&global_pi_board, &key);
-
-        if (slot && *slot == pid)
-            __sync_val_compare_and_swap(slot, pid, 0);
-    }
+    pi_board_clear(pid);
 
     /* Remove any remaining waiter/owner references to this PID. */
     if (!taskc || READ_ONCE(taskc->pi_waiter_cnt))
         bpf_for_each_map_elem(&pi_waiter_owner_map, pi_exit_cleanup_cb, &ctx, 0);
+}
+
+enum pi_holder_queue { PI_HOLDER_UNQUEUED, PI_HOLDER_LOCAL, PI_HOLDER_BK };
+
+/* Where @p waits: nowhere (running, sleeping, being enqueued), a local queue, a BK queue */
+static __always_inline enum pi_holder_queue pi_holder_queue(struct task_struct *p)
+{
+    struct scx_dispatch_q *dsq = BPF_CORE_READ(p, scx.dsq);
+
+    if (!dsq)
+        return PI_HOLDER_UNQUEUED;
+    return BPF_CORE_READ(dsq, id) & SCX_DSQ_FLAG_BUILTIN ? PI_HOLDER_LOCAL : PI_HOLDER_BK;
 }
 
 static long pg_rb_cb(const struct bpf_dynptr *dynptr, void *ctx)
@@ -1453,7 +1473,7 @@ static long pg_rb_cb(const struct bpf_dynptr *dynptr, void *ctx)
         u32 waiter_pid = ev.pid;
         u32 owner_pid = ev.owner_pid;
         u32 *existing_owner;
-        bool duplicate = false;
+        bool duplicate = false, boosted = false;
         s32 empty_slot = -1;
 
         stat_inc(STAT_LOCK_HINT_CONFLICT);
@@ -1466,7 +1486,17 @@ static long pg_rb_cb(const struct bpf_dynptr *dynptr, void *ctx)
             if (bpf_map_update_elem(&pi_waiter_owner_map, &waiter_pid,
                                     &owner_pid, BPF_ANY))
                 goto release;	/* no boost without the entry that ends it */
-            pi_set_task_rt(owner_ctx, owner_pid);
+            boosted = pi_set_task_rt(owner_ctx, owner_pid);
+        }
+
+        /*
+         * dispatch() pulls holders only from our own DSQs. A CPU's local queue
+         * belongs to the kernel, under that CPU's rq lock: kick that CPU instead.
+         */
+        if (pi_holder_queue(owner) == PI_HOLDER_LOCAL) {
+            if (boosted && owner_ctx->last_cpu < nr_cpus)
+                scx_bpf_kick_cpu(owner_ctx->last_cpu, SCX_KICK_PREEMPT);
+            goto release;
         }
 
 #pragma clang loop unroll(full)
@@ -3586,6 +3616,17 @@ void BPF_STRUCT_OPS(dispatch, s32 cpu, struct task_struct *prev)
                 bpf_task_release(owner_task);
                 continue;
             }
+            enum pi_holder_queue where = pi_holder_queue(owner_task);
+            bool boosted = READ_ONCE(owner_ctx->pi_waiter_cnt);
+
+            /* the boost is over, or a local queue holds it: the slot is done */
+            if (!boosted || where == PI_HOLDER_LOCAL)
+                __sync_val_compare_and_swap(slot, pid_to_pull, 0);
+            /* only a holder in a BK queue needs the pull */
+            if (!boosted || where != PI_HOLDER_BK) {
+                bpf_task_release(owner_task);
+                continue;
+            }
 
             const struct cpumask *allowed =
                 (const struct cpumask *)owner_task->cpus_ptr;
@@ -3613,6 +3654,7 @@ void BPF_STRUCT_OPS(dispatch, s32 cpu, struct task_struct *prev)
             }
 
             u64 cgid_to_pull = owner_ctx->current_cgid;
+#if DEBUG
             char cg_name_buf[32];
             struct cgroup *owner_cgrp =
                 bpf_cgroup_from_id(cgid_to_pull);
@@ -3623,6 +3665,7 @@ void BPF_STRUCT_OPS(dispatch, s32 cpu, struct task_struct *prev)
                 2, pid_to_pull, cpu, cg_name_buf);
             if (owner_cgrp)
                 bpf_cgroup_release(owner_cgrp);
+#endif
 
             /* dst_cpu is in the owner's mask (checked above) */
             {
