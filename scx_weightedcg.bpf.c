@@ -2124,11 +2124,14 @@ static __always_inline s32 try_wake_assigned_rt(struct task_struct *p,
     if (!previous)
         flags |= SCX_ENQ_HEAD | SCX_ENQ_PREEMPT;
 #if RT_VTIME
-    else if (time_before(p->scx.dsq_vtime, target->rt_vtime_now)) {
-        /* Respect service debt but only interrupt for the first waiter.
-         * Further arrivals can otherwise repeatedly cut off a short run. */
-        flags |= SCX_ENQ_HEAD;
-        if (previous == 1)
+    else {
+        u64 lag = time_delta(target->rt_vtime_now, p->scx.dsq_vtime);
+
+        /* Small debts get the next turn. Only interrupt a foreground
+         * peer if the first waiter is over a virtual slice behind. */
+        if (lag)
+            flags |= SCX_ENQ_HEAD;
+        if (previous == 1 && lag > task_slice_ns)
             flags |= SCX_ENQ_PREEMPT;
     }
 #endif
