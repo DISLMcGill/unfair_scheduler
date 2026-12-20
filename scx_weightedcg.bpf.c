@@ -120,6 +120,7 @@ struct cgrp_ctx {
 	u32			queued;
 	u32			weight;
 	u32			hweight;
+	u32			nr_fallback;	// runnable tasks using weighted fallback
 	u64			child_weight_sum;
 	u64			hweight_gen;
 	s64			cvtime_delta;
@@ -172,7 +173,7 @@ struct task_ctx {
 #if WEIGHTED_FALLBACK_DSQ
     /* Keep the fallback flags together before the aligned counters. */
 #if LOCAL_PARTITIONS
-    u8      shared_only;
+    u8      in_fallback;    // stays set across slices until the task leaves
 #endif
     u8      fallback_weighted; // task is resident in weighted fallback DSQ
     u64     fallback_slice_ns;
@@ -2352,43 +2353,51 @@ s32 BPF_STRUCT_OPS(select_cpu, struct task_struct *p, s32 prev_cpu, u64 wake_fla
     // return scx_bpf_select_cpu_dfl(p, prev_cpu, wake_flags, &is_idle);
 }
 
+/* Kernel threads and RT tasks have their own paths. Only background
+ * tasks with a restricted CPU mask use the fallback queues. */
+static __always_inline bool uses_fallback(const struct task_struct *p)
+{
+    return p->nr_cpus_allowed != nr_cpus;
+}
+
 #if LOCAL_PARTITIONS
 #define FALLBACK_PARTS 5
 
-/* DSQ 0 remains the common weighted queue. Only one minimum-weight
- * cgroup may use the additional queues, while its peers are idle. */
-static u64 partition_cgid;
-static u64 shared_peers;
+/* Serialize membership changes only. A task requeuing after a short
+ * slice stays counted, so the common case needs no lock or shared write. */
+private(FALLBACK) struct bpf_spin_lock fallback_lock;
+static volatile u32 fallback_groups;
 
 static __always_inline u64 fallback_id(u32 index)
 {
     return (u64)(index % FALLBACK_PARTS + 1) << 48;
 }
 
-static __always_inline void leave_partition(struct task_ctx *taskc)
+static __always_inline void leave_fallback(struct task_ctx *taskc, struct cgrp_ctx *cgc)
 {
-    if (taskc && taskc->shared_only) {
-        taskc->shared_only = 0;
-        __sync_fetch_and_sub(&shared_peers, 1);
-    }
+    if (!taskc || !taskc->in_fallback)
+        return;
+
+    taskc->in_fallback = 0;
+    bpf_spin_lock(&fallback_lock);
+    if (--cgc->nr_fallback == 0)
+        fallback_groups--;
+    bpf_spin_unlock(&fallback_lock);
 }
 
-static __always_inline u64 admission_dsq(struct task_ctx *taskc, u64 cgid,
-                                         u32 weight, u32 cpu, bool local)
+static __always_inline u64 admission_dsq(struct task_ctx *taskc, struct cgrp_ctx *cgc,
+                                         u32 cpu, bool local)
 {
-    if (!partition_cgid && weight == 1)
-        __sync_val_compare_and_swap(&partition_cgid, 0, cgid);
-
-    if (cgid != partition_cgid) {
-        if (!taskc->shared_only) {
-            taskc->shared_only = 1;
-            __sync_fetch_and_add(&shared_peers, 1);
-        }
-        return FALLBACK_DSQ;
+    if (!taskc->in_fallback) {
+        taskc->in_fallback = 1;
+        bpf_spin_lock(&fallback_lock);
+        if (++cgc->nr_fallback == 1)
+            fallback_groups++;
+        bpf_spin_unlock(&fallback_lock);
     }
 
-    leave_partition(taskc);
-    if (!local || shared_peers || weight != 1)
+    /* Competing cgroups need a common virtual-time ordering. */
+    if (!local || fallback_groups != 1)
         return FALLBACK_DSQ;
     stat_inc(STAT_PARTITION);
     return fallback_id(cpu);
@@ -2400,7 +2409,7 @@ static bool dispatch_partition(u32 cpu, struct cpu_ctx *cpuc)
      * the foreground goes away, or while draining a mixed workload. */
     u32 round = cpuc->fallback_round;
     u32 first = round >> 1;
-    if (cpuc->rt_assigned_cnt && !shared_peers)
+    if (cpuc->rt_assigned_cnt && fallback_groups == 1)
         first = (round & 15) ? cpu : round >> 4;
     int i;
 
@@ -2461,6 +2470,12 @@ void BPF_STRUCT_OPS(enqueue, struct task_struct *p, u64 enq_flags)
     u32 tgt = nr_cpus;
 
     cgrp_enqueue_stat( cgrp, cgc, p->pid );
+
+#if LOCAL_PARTITIONS
+    /* A runnable task can change CPU affinity without going to sleep. */
+    if (taskc->in_fallback && !uses_fallback(p))
+        leave_fallback(taskc, cgc);
+#endif
 
 #if LOCK_HINTING
     u8 rt_class = taskc->rt_class;
@@ -2548,13 +2563,11 @@ void BPF_STRUCT_OPS(enqueue, struct task_struct *p, u64 enq_flags)
         if (enq_flags & SCX_ENQ_LAST)
             scx_bpf_kick_cpu(bpf_get_smp_processor_id(), SCX_KICK_IDLE);
 
-        if (p->nr_cpus_allowed != nr_cpus) {
+        if (uses_fallback(p)) {
             set_bypassed_at(p, taskc);
     
             u32 cpu = bpf_get_smp_processor_id();
             struct cpu_ctx *cpuc = find_cpu_ctx(cpu);
-
-            log("\tenqueue: RT active and weight < 100, skipping global enqueue for pid %d", 2, p->pid);
 
 #if WEIGHTED_FALLBACK_DSQ
             u64 tvtime = p->scx.dsq_vtime;
@@ -2584,7 +2597,7 @@ void BPF_STRUCT_OPS(enqueue, struct task_struct *p, u64 enq_flags)
                          cgc->nr_runnable <= p->nr_cpus_allowed &&
                          scx_bpf_task_cpu(p) == cpu &&
                          bpf_cpumask_test_cpu(cpu, p->cpus_ptr);
-            dsq = admission_dsq(taskc, cgid, cgc->weight, cpu, local);
+            dsq = admission_dsq(taskc, cgc, cpu, local);
 #endif
             scx_bpf_dsq_insert_vtime(p, dsq, slice, tvtime, enq_flags);
 #else
@@ -2804,9 +2817,15 @@ void BPF_STRUCT_OPS(running, struct task_struct *p)
         {
             cgrp_running_stat( cgid, cgc, cpuc );
             #if RT_ACTIVE_CHECK
-            //if ( cpuc && cpu_rt_active(cpuc) && p->scx.slice > BK_ACTIVE_SLICE_NS )
-            if ( cgc->weight < 100 && cpuc && cpu_rt_active(cpuc) && p->scx.slice > BK_ACTIVE_SLICE_NS )
+            /* A direct wake or migration can bring a longer slice here. */
+            if (cpuc && cpu_rt_active(cpuc) && p->scx.slice > BK_ACTIVE_SLICE_NS &&
+                uses_fallback(p)) {
                 p->scx.slice = BK_ACTIVE_SLICE_NS;
+#if WEIGHTED_FALLBACK_DSQ
+                if (taskc)
+                    taskc->fallback_slice_ns = BK_ACTIVE_SLICE_NS;
+#endif
+            }
             #endif
         }
 
@@ -2857,7 +2876,8 @@ void BPF_STRUCT_OPS(stopping, struct task_struct *p, bool runnable)
     u64 charged_slice = task_slice_ns;
 #if WEIGHTED_FALLBACK_DSQ
     bool weighted = taskc->fallback_weighted && cgc && !cgc->rt_class;
-    if (weighted && taskc->fallback_slice_ns)
+    /* Direct wakes can receive a short slice without visiting a weighted DSQ. */
+    if (taskc->fallback_slice_ns)
         charged_slice = taskc->fallback_slice_ns;
 #endif
     u64 used = charged_slice > p->scx.slice ? charged_slice - p->scx.slice : 0;
@@ -2992,7 +3012,7 @@ void BPF_STRUCT_OPS(quiescent, struct task_struct *p, u64 deq_flags)
             scx_bpf_error("quiescent: task_ctx lookup failed for pid %d", p->pid);
         decrement_enq_count( taskc, cgc, cgrp->kn->id );
 #if LOCAL_PARTITIONS
-        leave_partition(taskc);
+        leave_fallback(taskc, cgc);
 #endif
     }
 
@@ -3658,9 +3678,6 @@ err_destroy_dsq:
 void BPF_STRUCT_OPS(cgroup_exit, struct cgroup *cgrp)
 {
     u64 cgid = cgrp->kn->id;
-#if LOCAL_PARTITIONS
-    __sync_val_compare_and_swap(&partition_cgid, cgid, 0);
-#endif
 
     /*
     * For now, there's no way find and remove the cgv_node if it's on the
@@ -3694,7 +3711,7 @@ void BPF_STRUCT_OPS(cgroup_move, struct task_struct *p,
     struct task_ctx *taskc = bpf_task_storage_get(&task_ctx, p, 0, 0);
     if ( !taskc ) return;
 #if LOCAL_PARTITIONS
-    leave_partition(taskc);
+    leave_fallback(taskc, from_cgc);
 #endif
 
 #if LOCK_HINTING
@@ -3760,7 +3777,13 @@ void BPF_STRUCT_OPS(exit_task, struct task_struct *p, struct scx_exit_task_args 
         return;
     }
 #if LOCAL_PARTITIONS
-    leave_partition(taskc);
+    if (taskc->in_fallback) {
+        struct cgroup *cgrp = scx_bpf_task_cgroup(p);
+        struct cgrp_ctx *cgc = find_cgrp_ctx(cgrp);
+        if (cgc)
+            leave_fallback(taskc, cgc);
+        bpf_cgroup_release(cgrp);
+    }
 #endif
 
     if (taskc->rt_cpu < nr_cpus)
