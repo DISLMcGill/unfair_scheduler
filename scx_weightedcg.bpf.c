@@ -2246,7 +2246,7 @@ static __always_inline u64 guard_thresh_jiffies(void)
     return (u64)starve_guard_ms * kernel_hz() / 1000;
 }
 
-/* The kernel watchdog's own clock: jiffies since the task became runnable. */
+/* The kernel watchdog's own clock: jiffies since the task became runnable, reset whenever it is picked. */
 static __always_inline bool guard_is_starved(struct task_struct *p)
 {
     u64 waited = bpf_jiffies64() - (u64)p->scx.runnable_at;
@@ -2258,6 +2258,12 @@ static __always_inline void guard_touch(struct task_ctx *taskc, u32 cpu)
 {
     taskc->starve_touch = 1;	/* stopping(): no vtime charge */
     stat_inc(STAT_STARVE_TOUCH);
+    /*
+     * The kick runs from irq_work right after the switch to the task and sets
+     * need_resched. The task wakes up inside schedule() (or a preemption path),
+     * which loops while need_resched is set, so it is switched out again before
+     * it runs any of its own code.
+     */
     scx_bpf_kick_cpu(cpu, SCX_KICK_PREEMPT);
 }
 
