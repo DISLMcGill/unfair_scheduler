@@ -43,7 +43,7 @@ class CatalogTests(unittest.TestCase):
                          [(8, 8, 8), (16, 16, 16), (24, 24, 24), (24, 24, 24), (8, 24, 24), (8, 8, 0),
                           (24, 24, 24)])
         self.assertEqual(default.config("ufs"), dict(cpus=list(range(0, 16, 2)), clients=8,
-                         burns=8, warmup=10, seconds=30, limit=130, scheduler="ufs"))
+                         burns=8, warmup=10, seconds=60, limit=160, scheduler="ufs"))
 
     def test_oversubscribed_suite_runs_24_clients_and_workers_on_eight_cores(self):
         definitions = catalog.load()

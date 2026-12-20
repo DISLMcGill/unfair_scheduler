@@ -128,7 +128,7 @@ class WorkloadTests(unittest.TestCase):
     def test_xml_is_private_and_stable_across_trials(self):
         xml = """<parameters><url>jdbc:postgresql://db.example.org:5432/benchbase?sslmode=disable&amp;ApplicationName=tpcc&amp;other=1</url>
           <username>admin</username><password>private</password><terminals>24</terminals>
-          <works><work><time>60</time><warmup>10</warmup></work></works></parameters>"""
+          <works><work><time>30</time><warmup>10</warmup></work></works></parameters>"""
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / "config.xml"
             src.write_text(xml)
@@ -142,7 +142,7 @@ class WorkloadTests(unittest.TestCase):
             self.assertIn("ApplicationName=trial_a_tpcc&other=1", a.findtext("url"))
             self.assertIn("trial_b_tpcc", b.findtext("url"))
             self.assertEqual(a.findtext("terminals"), "8")
-            self.assertEqual(a.findtext("works/work/time"), "30")
+            self.assertEqual(a.findtext("works/work/time"), "60")
             self.assertEqual(src.read_text(), xml)
 
     def test_restart_invalidates_run(self):
@@ -158,19 +158,19 @@ class WorkloadTests(unittest.TestCase):
     def test_extract_benchbase_metrics_and_reject_wrong_trial(self):
         labels = ["Average", "Median", "95th Percentile", "99th Percentile", "Maximum"]
         summary = {"Final State": "EXIT", "Benchmark Type": "tpcc", "terminals": "8",
-                   "Measured Requests": 300, "Elapsed Time (nanoseconds)": 30_000_000_000,
+                   "Measured Requests": 600, "Elapsed Time (nanoseconds)": 60_000_000_000,
                    "Throughput (requests/second)": 10,
                    "Latency Distribution": {name + " Latency (microseconds)": 2250
                                             for name in labels}}
-        udf = dict(udf_count=90, elapsed=30)
-        row = runner.metrics(summary, udf, [145, 95], workload())
+        udf = dict(udf_count=180, elapsed=60)
+        row = runner.metrics(summary, udf, [290, 190], workload())
         self.assertEqual(row["p99_ms"], 2.25)
         self.assertEqual(row["udf_runs_s"], 3)
-        for cfg in (workload(clients=24), workload(seconds=60)):
+        for cfg in (workload(clients=24), workload(seconds=30)):
             with self.assertRaises(RuntimeError):
-                runner.metrics(summary, udf, [145, 95], cfg)
+                runner.metrics(summary, udf, [290, 190], cfg)
         with self.assertRaises(RuntimeError):
-            runner.metrics(summary | {"Final State": "ERROR"}, udf, [145, 95], workload())
+            runner.metrics(summary | {"Final State": "ERROR"}, udf, [290, 190], workload())
 
     def test_compressed_cpu_masks_for_both_sockets(self):
         self.assertEqual(server.cpu_mask([0]), "0")
@@ -370,7 +370,7 @@ class BaselineTests(unittest.TestCase):
         self.create("base", workload())
         self.create("short", workload(), (1,))
         self.create("failed", workload(), status="invalid")
-        self.create("other", workload(seconds=60))
+        self.create("other", workload(seconds=30))
         for bad in ("short", "failed", "../base"):
             with self.assertRaises(ValueError):
                 results.promote(bad, "no")

@@ -110,7 +110,7 @@ python3 bench.py run tpcc_8 --scheduler eevdf
 ```
 
 The default is UFS with three trials. Each trial warms up for 10 seconds
-and measures for 30 seconds. Add `--repeat 1` for a quick check or
+and measures for 60 seconds. Add `--repeat 1` for a quick check or
 `--instrument` for host, PostgreSQL and JVM diagnostics. Use
 `python3 bench.py run --help` for other options.
 

@@ -14,7 +14,7 @@
     <works>
         <work>
             <warmup>10</warmup>
-            <time>30</time>
+            <time>60</time>
             <rate>10000</rate>
             <weights>45,43,4,4,4</weights>
         </work>
