@@ -2219,8 +2219,31 @@ static __always_inline void kthread_enqueue(struct task_struct *p,
     scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, task_slice_ns, enq_flags);
 }
 
-/* Starvation guard: a BK task runnable for starve_guard_ms is switched in and
- * preempted before it runs an instruction of its own, which resets the 30 s watchdog. */
+/*
+ * Starvation guard
+ *
+ * UFS starves BK tasks while RT tasks keep every CPU busy. sched_ext does not
+ * allow that: if a runnable task has not been picked for 30 s, the kernel
+ * watchdog ejects the scheduler. The watchdog only checks when a task was last
+ * picked (p->scx.runnable_at), not whether it made progress.
+ *
+ * So the guard "touches" a starved task: it lets the task be picked and takes
+ * the CPU away again before the task runs any of its own code. That resets the
+ * watchdog clock, but the task cannot take a lock or do any work.
+ *
+ * Finding them: a BPF timer runs every 5 s and looks for BK tasks that have
+ * been runnable for starve_guard_ms (default 10 s), so each one is touched
+ * within about 15 s.
+ *  - Tasks in the cgroup and fallback DSQs are moved to the head of a CPU's
+ *    local DSQ with SCX_ENQ_PREEMPT and marked starve_touch (guard_scan_dsq()).
+ *  - Tasks already in a local DSQ cannot be moved. The timer sets guard_no_head
+ *    on that CPU instead, so RT tasks queue behind them rather than ahead.
+ *
+ * The touch: when the task is picked, running() kicks its own CPU
+ * (guard_touch()). The kick takes effect right after the switch: it empties the
+ * slice and sets need_resched, so the task is switched out again at once.
+ * stopping() charges it no time.
+ */
 struct guard_timer_val {
     struct bpf_timer t;
 };
