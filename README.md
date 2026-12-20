@@ -88,12 +88,6 @@ Follow the [setup guide](benchmark/INSTALL.md) to prepare the two hosts,
 then [run and compare workloads](benchmark/README.md#run-a-benchmark)
 from the `benchmark/` directory.
 
-## Experiments
-
-To reproduce the experiments from the paper, see the companion environment repository, which contains the Dockerfile and scripts used for the evaluation:
-
-https://github.com/normal-account/unfair_scheduler_env
-
 ## Artifacts
 
 The artifacts from the paper, along with the scripts used to generate the plots, are available in the artifact repository:
