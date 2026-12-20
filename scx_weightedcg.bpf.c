@@ -199,7 +199,7 @@ struct task_ctx {
     u64     fallback_slice_ns;
 #endif
 
-#if DEBUG || SHARED_FOREGROUND
+#if DEBUG || SHARED_FOREGROUND || WEIGHTED_FALLBACK_DSQ
     u64 run_start_exec_ns;
 #endif
 
@@ -2470,6 +2470,10 @@ s32 BPF_STRUCT_OPS(select_cpu, struct task_struct *p, s32 prev_cpu, u64 wake_fla
         scx_bpf_error("task_ctx lookup failed");
         return prev_cpu;
     }
+#if WEIGHTED_FALLBACK_DSQ
+    /* a direct insert from here is not weighted; enqueue() sets it again */
+    taskc->fallback_weighted = 0;
+#endif
 
     if (is_kthread(p))
         return kthread_select_cpu(p, taskc, prev_cpu, wake_flags);
@@ -3162,6 +3166,11 @@ void BPF_STRUCT_OPS(running, struct task_struct *p)
 
     if (taskc) {
         taskc->last_cpu = cpu;
+#if WEIGHTED_FALLBACK_DSQ
+        /* the queue head sets the clock, not the largest charged vtime */
+        if (taskc->fallback_weighted && time_before(fallback_vtime_now, p->scx.dsq_vtime))
+            fallback_vtime_now = p->scx.dsq_vtime;
+#endif
 
         /* starvation guard: touch a task the timer moved, or a BK task leaving a flagged CPU */
         bool guard_flagged = bk_local_dec(taskc);
@@ -3182,7 +3191,7 @@ void BPF_STRUCT_OPS(running, struct task_struct *p)
             pi_boost_inc(taskc, cpu, p->pid);
 #endif
 
-#if DEBUG || SHARED_FOREGROUND
+#if DEBUG || SHARED_FOREGROUND || WEIGHTED_FALLBACK_DSQ
         taskc->run_start_exec_ns = p->se.sum_exec_runtime;
 #endif
     } else {
@@ -3291,9 +3300,10 @@ void BPF_STRUCT_OPS(stopping, struct task_struct *p, bool runnable)
 #if WEIGHTED_FALLBACK_DSQ
     /* Pinned fallback tasks carry the cgroup weight directly. */
     if (weighted) {
+        /* a short BK slice ends at the tick: charge the time it ran */
+        if (!touched)
+            used = p->se.sum_exec_runtime - taskc->run_start_exec_ns;
         p->scx.dsq_vtime += used * HWEIGHT_ONE / (cgc->hweight ?: 1);
-        if (time_before(fallback_vtime_now, p->scx.dsq_vtime))
-            fallback_vtime_now = p->scx.dsq_vtime;
     } else {
         p->scx.dsq_vtime += used * 100 / p->scx.weight;
     }
@@ -3368,16 +3378,6 @@ log_and_out:
 #define DEQUEUE_SLEEP 1
 void BPF_STRUCT_OPS(dequeue, struct task_struct *p, u64 deq_flags)
 {
-#if WEIGHTED_FALLBACK_DSQ
-    struct task_ctx *taskc = bpf_task_storage_get(&task_ctx, p, 0, 0);
-    if (taskc) {
-        taskc->fallback_weighted = 0;
-        taskc->fallback_slice_ns = 0;
-    } else {
-        scx_bpf_error("dequeue: task_ctx lookup failed for pid %d", p->pid);
-    }
-#endif
-
     if (deq_flags & DEQUEUE_SLEEP)
     {
         log("\tdequeue: SLEEP pid %d comm %s", 1, p->pid, p->comm);
