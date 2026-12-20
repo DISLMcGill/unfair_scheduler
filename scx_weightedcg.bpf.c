@@ -103,6 +103,7 @@ struct cpu_ctx {
 
     u32 rt_claim_pid;  // 0 = free, else pid that reserved this cpu for RT
     u64 rt_assigned_cnt; // stable RT task assignments targeting this CPU
+    u32 released;       // a higher sched class has the CPU (cpu_release)
 
     /* starvation guard: BK tasks inserted into this CPU's local DSQ */
     u32 bk_local_nr;    // BK tasks queued in the local DSQ by select_cpu()
@@ -1089,6 +1090,27 @@ static struct cpu_ctx *find_cpu_ctx(u32 cpu)
     return cpuc;
 }
 
+#define SCHED_FIFO	1
+#define SCHED_RR	2
+#define SCHED_DEADLINE	6
+
+/* A higher sched class (RT, DL) has taken @cpu */
+static __always_inline bool cpu_released(u32 cpu)
+{
+    struct cpu_ctx *cpuc = bpf_map_lookup_elem(&cpu_ctx, &cpu);
+    struct task_struct *curr;
+    u32 policy;
+
+    if (cpuc && READ_ONCE(cpuc->released))
+        return true;
+    /* taken while idle: cpu_release() comes only when it preempts a sched_ext task */
+    curr = __COMPAT_scx_bpf_cpu_curr(cpu);
+    if (!curr)
+        return false;
+    policy = curr->policy;
+    return policy == SCHED_FIFO || policy == SCHED_RR || policy == SCHED_DEADLINE;
+}
+
 static struct cgrp_ctx *find_cgrp_ctx(struct cgroup *cgrp)
 {
     struct cgrp_ctx *cgc;
@@ -1831,6 +1853,33 @@ static void release_rt_cpu_assignment(struct task_struct *p,
 /* CPUSET ASSIGNMENT END */
 
 #if PIN_TASKS
+/*
+ * @cpu, the task's assigned CPU, is taken by a higher sched class: run where
+ * it last ran unless an RT task is there, else on an idle CPU, else on a CPU
+ * that runs BK work, until @cpu is back (the assignment stays).
+ */
+static __always_inline u32 rt_cpu_elsewhere(struct task_struct *p, u32 cpu)
+{
+    s32 alt = scx_bpf_task_cpu(p);
+    u32 c;
+
+    if (alt >= 0 && (u32)alt != cpu && (u32)alt < nr_cpus &&
+        bpf_cpumask_test_cpu(alt, p->cpus_ptr) &&
+        cpu_cls(alt, p->pid) != CPU_RT && !cpu_released(alt))
+        return alt;
+
+    alt = scx_bpf_pick_idle_cpu(p->cpus_ptr, 0);
+    if (alt >= 0 && (u32)alt < nr_cpus)
+        return alt;
+
+    bpf_for(c, 0, nr_cpus) {
+        if (c != cpu && bpf_cpumask_test_cpu(c, p->cpus_ptr) &&
+            cpu_cls(c, p->pid) == CPU_BK && !cpu_released(c))
+            return c;
+    }
+    return cpu;
+}
+
 static u32 pick_cpu_to_kick_for_rt(struct task_struct *p, u32 hint_cpu,
                         bool *is_idle, bool *can_kick)
 {
@@ -1847,6 +1896,8 @@ static u32 pick_cpu_to_kick_for_rt(struct task_struct *p, u32 hint_cpu,
     cpu = get_or_assign_rt_cpu(p, allowed);
     if (cpu >= nr_cpus)
         return nr_cpus;
+    if (cpu_released(cpu))
+        cpu = rt_cpu_elsewhere(p, cpu);
 
     cls = cpu_cls(cpu, p->pid);
 
@@ -2146,7 +2197,8 @@ static __always_inline s32 try_wake_assigned_rt(struct task_struct *p,
         return -1;
 
     target = find_cpu_ctx(cpu);
-    if (!target)
+    /* don't wait behind a higher class */
+    if (!target || cpu_released(cpu))
         return -1;
 
     u64 flags = SCX_ENQ_CPU_SELECTED;
@@ -2750,6 +2802,7 @@ void BPF_STRUCT_OPS(enqueue, struct task_struct *p, u64 enq_flags)
     struct cgroup *cgrp;
     struct cgrp_ctx *cgc;
     struct cpu_ctx *tgtc;
+    bool kick_idle = false;
 
     taskc = bpf_task_storage_get(&task_ctx, p, 0, 0);
     if (!taskc) {
@@ -2880,6 +2933,8 @@ void BPF_STRUCT_OPS(enqueue, struct task_struct *p, u64 enq_flags)
         /* ENQ_LAST: this CPU already picked idle, make it dispatch again */
         if (enq_flags & SCX_ENQ_LAST)
             scx_bpf_kick_cpu(bpf_get_smp_processor_id(), SCX_KICK_IDLE);
+        /* moved off a CPU a higher class took (cpu_release): wake an idle CPU for it */
+        kick_idle = enq_flags & SCX_ENQ_REENQ;
 
         if (uses_fallback(p)) {
             set_bypassed_at(p, taskc);
@@ -2952,6 +3007,12 @@ void BPF_STRUCT_OPS(enqueue, struct task_struct *p, u64 enq_flags)
         scx_bpf_dsq_nr_queued(cgrp->kn->id), cgrp_slice_ns, cgc->enq_count);
 
 out_release:
+    if (kick_idle) {
+        s32 idle = scx_bpf_pick_idle_cpu(p->cpus_ptr, 0);
+
+        if (idle >= 0)
+            scx_bpf_kick_cpu(idle, SCX_KICK_IDLE);
+    }
 
     bpf_cgroup_release(cgrp);
 }
@@ -4133,6 +4194,28 @@ s32 BPF_STRUCT_OPS_SLEEPABLE(init)
     return ret;
 }
 
+/* A higher sched class took @cpu: place the tasks queued there again */
+void BPF_STRUCT_OPS(cpu_release, s32 cpu, struct scx_cpu_release_args *args)
+{
+    struct cpu_ctx *cpuc;
+
+    /* a stopper task (migration/N) is gone in microseconds */
+    if (args->reason == SCX_CPU_PREEMPT_STOP)
+        return;
+    cpuc = find_cpu_ctx(cpu);
+    if (cpuc)
+        WRITE_ONCE(cpuc->released, 1);
+    scx_bpf_reenqueue_local();
+}
+
+void BPF_STRUCT_OPS(cpu_acquire, s32 cpu, struct scx_cpu_acquire_args *args)
+{
+    struct cpu_ctx *cpuc = find_cpu_ctx(cpu);
+
+    if (cpuc)
+        WRITE_ONCE(cpuc->released, 0);
+}
+
 void BPF_STRUCT_OPS(ufs_exit, struct scx_exit_info *ei)
 {
     UEI_RECORD(uei, ei);
@@ -4199,6 +4282,8 @@ SCX_OPS_DEFINE(weightedcg_ops,
         .dequeue		    = (void *)dequeue,
         .init_task		    = (void *)init_task,
         .exit_task          = (void *)exit_task,
+        .cpu_acquire        = (void *)cpu_acquire,
+        .cpu_release        = (void *)cpu_release,
         .cgroup_set_weight	= (void *)cgroup_set_weight,
         .cgroup_init		= (void *)cgroup_init,
         .cgroup_exit		= (void *)cgroup_exit,
