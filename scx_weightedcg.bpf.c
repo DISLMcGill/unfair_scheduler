@@ -1386,7 +1386,8 @@ static long pi_exit_cleanup_cb(void *map, void *key, void *value, void *priv)
     return 0;
 }
 
-static __always_inline void pi_cleanup_exiting_task(u32 pid)
+static __always_inline void pi_cleanup_exiting_task(u32 pid,
+                                                    struct task_ctx *taskc)
 {
     struct pi_exit_cleanup_ctx ctx = {
         .pid = pid,
@@ -1405,7 +1406,8 @@ static __always_inline void pi_cleanup_exiting_task(u32 pid)
     }
 
     /* Remove any remaining waiter/owner references to this PID. */
-    bpf_for_each_map_elem(&pi_waiter_owner_map, pi_exit_cleanup_cb, &ctx, 0);
+    if (!taskc || READ_ONCE(taskc->pi_waiter_cnt))
+        bpf_for_each_map_elem(&pi_waiter_owner_map, pi_exit_cleanup_cb, &ctx, 0);
 }
 
 static long pg_rb_cb(const struct bpf_dynptr *dynptr, void *ctx)
@@ -4072,11 +4074,12 @@ void BPF_STRUCT_OPS(exit_task, struct task_struct *p, struct scx_exit_task_args 
     u64 cgid = 0;
     u8 rt_class = 0;
 
+    struct task_ctx *taskc = bpf_task_storage_get(&task_ctx, p, 0, 0);
+
 #if LOCK_HINTING
-    pi_cleanup_exiting_task((u32)p->pid);
+    pi_cleanup_exiting_task((u32)p->pid, taskc);
 #endif
 
-    struct task_ctx *taskc = bpf_task_storage_get(&task_ctx, p, 0, 0);
     if ( !taskc ) 
     {
         scx_bpf_error("exit_task: !taskc for pid %d", p->pid);
