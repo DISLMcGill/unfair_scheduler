@@ -1,0 +1,56 @@
+name: ufs-benchmark
+
+# Install exactly one role on each host. The client reaches the server via
+# the configured network address, never through Compose service discovery.
+services:
+  postgres:
+    build: ./server
+    container_name: ${SERVER_CONTAINER:-ufs-postgres}
+    network_mode: host
+    pid: host
+    cgroup: host
+    cap_add: [SYS_NICE]
+    shm_size: 1gb
+    environment:
+      POSTGRES_DB: ${DB_NAME:?run environment/configure.py}
+      POSTGRES_USER: ${DB_USER:?run environment/configure.py}
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+      PGPORT: ${DB_PORT:?run environment/configure.py}
+      UFS_CLIENT_CIDR: ${DB_CLIENT_CIDR:?run environment/configure.py}
+    secrets: [db_password]
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - type: bind
+        source: /sys/fs/cgroup/parent
+        target: /sys/fs/cgroup/parent
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "ufs-db-ready"]
+      interval: 20s
+      timeout: 5s
+      start_period: 15m
+      retries: 3
+
+  benchbase:
+    init: true
+    build: ./client
+    container_name: ${CLIENT_CONTAINER:-ufs-benchbase}
+    network_mode: host
+    environment:
+      DB_HOST: ${DB_HOST:?run environment/configure.py}
+      DB_PORT: ${DB_PORT:?run environment/configure.py}
+      DB_NAME: ${DB_NAME:?run environment/configure.py}
+      DB_USER: ${DB_USER:?run environment/configure.py}
+      DB_PASSWORD_FILE: /run/secrets/db_password
+    secrets: [db_password]
+    volumes:
+      - results:/home/build/benchbase/results
+
+volumes:
+  pgdata:
+  results:
+
+secrets:
+  db_password:
+    file: ./secrets/db_password

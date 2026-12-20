@@ -1,0 +1,56 @@
+# Run `python3 bench.py list` to see the resolved counts and suite order.
+# TPC-C clients connect to PostgreSQL on the scheduler host.
+# The --scheduler flag selects ufs (default), eevdf or rr for the entire invocation.
+[defaults]
+benchmark = "tpcc_8"
+warmup = 10  # seconds
+seconds = 30 # measured seconds
+repeat = 3
+
+# Omitted clients and burns each inherit the CPU count after command-line overrides.
+# Each profile may also override warmup, seconds and repeat.
+[benchmarks.tpcc_8]
+cpus = 8
+
+[benchmarks.tpcc_16]
+cpus = 16
+
+[benchmarks.tpcc_24]
+cpus = 24
+
+# Split physical cores evenly across two nodes. Other profiles stay on one node.
+[benchmarks.tpcc_24_numa]
+cpus = 24
+numa = true
+
+# Give TPC-C and Q17 equal priority.
+[benchmarks.tpcc_24_same_prio]
+cpus = 24
+same_prio = true
+
+# Keep tpcc_24's client and worker counts on tpcc_8's eight physical cores.
+[benchmarks.tpcc_oversubscribed]
+cpus = 8
+clients = 24
+burns = 24
+
+[benchmarks.tpcc_standalone]
+cpus = 8
+burns = 0
+
+# Run each profile to completion before starting the next one.
+[suites]
+quick = ["tpcc_8"]
+numa = ["tpcc_24_numa"]
+oversubscribed = ["tpcc_oversubscribed"]
+same_prio = ["tpcc_24_same_prio"]
+standard = ["tpcc_8", "tpcc_16", "tpcc_24"]
+full = [
+    "tpcc_8",
+    "tpcc_16",
+    "tpcc_24",
+    "tpcc_24_numa",
+    "tpcc_oversubscribed",
+    "tpcc_standalone",
+    "tpcc_24_same_prio",
+]

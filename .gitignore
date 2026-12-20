@@ -16,3 +16,9 @@ dummy*
 results/
 __pycache__/
 .pytest_cache/
+
+# Local benchmark deployment and measurements
+/environment.toml
+/environment/.env
+/environment/secrets/
+/benchmark_results/

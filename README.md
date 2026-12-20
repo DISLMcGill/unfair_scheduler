@@ -80,6 +80,13 @@ To build and run the scheduler, you need the following dependencies:
    make
    ```
 
+## Benchmark framework
+
+Use the [benchmark framework](benchmark/README.md) to compare UFS, EEVDF
+and `SCHED_RR` with TPC-C transactions and competing PostgreSQL Q17 queries.
+Follow the [setup guide](environment/README.md) to prepare the two hosts,
+then see the [command reference](BENCHMARKING.md) to run and compare workloads.
+
 ## Experiments
 
 To reproduce the experiments from the paper, see the companion environment repository, which contains the Dockerfile and scripts used for the evaluation:

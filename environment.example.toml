@@ -1,0 +1,21 @@
+# Copy to environment.toml on both machines. No password goes in this file.
+[server]
+hostname = "db.example.org"  # PostgreSQL address reachable from the client
+container = "ufs-postgres"
+
+[client]
+hostname = "load.example.org"  # SSH destination or alias on the server
+container = "ufs-benchbase"
+
+# Optional. Omit these keys to use ~/.ssh/config and your SSH agent.
+[client.ssh]
+# user = "benchmark"
+# identity_file = "~/.ssh/id_ed25519"
+# port = 22
+
+[database]
+port = 5432
+name = "benchbase"
+user = "admin"
+# Restrict PostgreSQL connections to the load generator's source network.
+client_cidr = "192.0.2.10/32"
