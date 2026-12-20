@@ -67,7 +67,7 @@ enum stat_idx {
 
 #define MAX_CPUS      1024
 #define NUMA_NO_NODE  (-1)
-#define CPU_MASK_BITS 96
+#define CPU_MASK_BITS MAX_CPUS
 #define MASK_WORDS    ((CPU_MASK_BITS + 63) / 64)
 
 struct cgrp_stats {

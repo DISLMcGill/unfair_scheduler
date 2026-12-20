@@ -1894,8 +1894,12 @@ static u32 pick_cpu_to_kick_for_rt(struct task_struct *p, u32 hint_cpu,
     *can_kick = false;
 
     cpu = get_or_assign_rt_cpu(p, allowed);
-    if (cpu >= nr_cpus)
-        return nr_cpus;
+    /* no assignment (no task context or cgroup): stay, rather than an invalid CPU */
+    if (cpu >= nr_cpus) {
+        cpu = scx_bpf_task_cpu(p);
+        if (!bpf_cpumask_test_cpu(cpu, allowed))
+            cpu = bpf_cpumask_first(allowed);
+    }
     if (cpu_released(cpu))
         cpu = rt_cpu_elsewhere(p, cpu);
 
