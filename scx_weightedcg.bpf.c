@@ -3878,7 +3878,7 @@ s32 BPF_STRUCT_OPS(init_task, struct task_struct *p,
             (u32)cgc->rt_class);
     #endif /* DEBUG */
 
-    if (task_base_rt_class(p, cgc->rt_class))
+    if (cgc->rt_class)
     {
         taskc->rt_cpu = assign_rt_cpu(p, args->cgroup, taskc, true);
         log("\tinit_task: RT task %d allocated to CPU %u", 1, p->pid, taskc->rt_cpu);
@@ -3996,7 +3996,7 @@ void BPF_STRUCT_OPS(cgroup_move, struct task_struct *p,
     taskc->rt_class = taskc->cgrp_rt_class;
 #endif
 
-    if (task_base_rt_class(p, to_cgc->rt_class))
+    if (to_cgc->rt_class)
     {
         taskc->rt_cpu = assign_rt_cpu(p, to, taskc, true);
         log("\tcgroup_move: RT task %d allocated to CPU %u", 2, p->pid, taskc->rt_cpu);
