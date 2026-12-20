@@ -15,7 +15,7 @@ import math
 
 @cache
 def _rank(n):
-    """Lower order statistic used by benchmark.analysis.effect, or 0 if unbounded."""
+    """Lower order statistic used by framework.analysis.effect, or 0 if unbounded."""
     # Add fair-coin outcomes while the one-sided probability stays <= 1/40.
     rank, tail, mass = 0, 0, 1
     while 40 * (tail + mass) <= 1 << n:

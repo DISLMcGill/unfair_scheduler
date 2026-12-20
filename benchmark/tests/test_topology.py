@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from benchmark import topology
+from framework import topology
 
 
 class TopologyTests(unittest.TestCase):

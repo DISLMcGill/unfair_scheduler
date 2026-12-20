@@ -8,8 +8,8 @@ import signal
 import subprocess
 import sys
 
-from benchmark import analysis, catalog, diagnostics, results, runner, study, topology
-from benchmark.server import cpu_mask
+from framework import analysis, catalog, diagnostics, results, runner, study, topology
+from framework.server import cpu_mask
 
 SCHEDULERS = ("ufs", "eevdf", "rr")
 

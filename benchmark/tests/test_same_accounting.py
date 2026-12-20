@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from benchmark import runner
+from framework import runner
 
 
 class SharedAccountingTests(unittest.TestCase):

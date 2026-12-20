@@ -5,7 +5,7 @@ import sys
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-from benchmark import config
+from framework import config
 
 
 def configure(site, directory):

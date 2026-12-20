@@ -1,8 +1,8 @@
 import math
 import unittest
 
-from benchmark.analysis import effect
-from benchmark.power import plan, _rank
+from framework.analysis import effect
+from framework.power import plan, _rank
 
 
 class ThroughputPowerTests(unittest.TestCase):
@@ -69,7 +69,7 @@ class CalibrationTests(unittest.TestCase):
                 for arm, rate in zip(order, (100, 103))]
 
     def test_second_run_advantage_survives_label_balance(self):
-        from benchmark.analysis import repeatability
+        from framework.analysis import repeatability
         report = repeatability(self.samples())
         metric = report["metrics"]["tpcc_req_s"]
         self.assertAlmostEqual(metric["second_vs_first"]["median_pct"], 3)
@@ -79,7 +79,7 @@ class CalibrationTests(unittest.TestCase):
         self.assertEqual(report["metrics"]["p99_ms"]["cv_pct"], 0)
 
     def test_no_pooling(self):
-        from benchmark.analysis import repeatability
+        from framework.analysis import repeatability
         for changes in ({"commit": "other"}, {"scheduler": "rr"}, {"pair": 2}, {"arm": "B"}):
             rows = self.samples()
             rows[0].update(changes)

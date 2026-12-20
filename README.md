@@ -84,8 +84,9 @@ To build and run the scheduler, you need the following dependencies:
 
 Use the [benchmark framework](benchmark/README.md) to compare UFS, EEVDF
 and `SCHED_RR` with TPC-C transactions and competing PostgreSQL Q17 queries.
-Follow the [setup guide](environment/README.md) to prepare the two hosts,
-then see the [command reference](BENCHMARKING.md) to run and compare workloads.
+Follow the [setup guide](benchmark/INSTALL.md) to prepare the two hosts,
+then [run and compare workloads](benchmark/README.md#run-a-benchmark)
+from the `benchmark/` directory.
 
 ## Experiments
 

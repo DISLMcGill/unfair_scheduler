@@ -1,0 +1,5 @@
+# Local deployment settings, database password and measurements
+/environment.toml
+/environment/.env
+/environment/secrets/
+/results/

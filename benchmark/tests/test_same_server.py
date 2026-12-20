@@ -3,7 +3,7 @@ import os
 import unittest
 from unittest.mock import call, patch
 
-from benchmark import server
+from framework import server
 
 
 class SharedPriorityTests(unittest.TestCase):

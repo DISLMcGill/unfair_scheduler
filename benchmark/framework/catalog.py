@@ -1,12 +1,11 @@
 """Resolve a named workload or ordered suite locally, before contacting either server."""
 from dataclasses import dataclass
-from pathlib import Path
 import re
 import tomllib
 
-from . import topology
+from . import BENCHMARK_DIR, topology
 
-PATH = Path(__file__).resolve().parents[1] / "benchmarks.toml"
+PATH = BENCHMARK_DIR / "benchmarks.toml"
 TIMING = ("warmup", "seconds", "repeat")
 OPTIONS = ("cpus", "numa", "clients", "burns", "same_prio", *TIMING)
 

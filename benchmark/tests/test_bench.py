@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import bench
-from benchmark import catalog, config, server, results, runner, client, topology
+from framework import BENCHMARK_DIR, catalog, config, server, results, runner, client, topology
 
 HISTOGRAMS = (
     "Aborted Transactions:\nNewOrder/01 [10]\n\n"
@@ -25,6 +25,27 @@ HISTOGRAMS = (
 def workload(scheduler="ufs", **changes):
     with patch.object(topology, "discover", return_value={0: list(range(0, 48, 2))}):
         return catalog.load().select(**changes)[0].config(scheduler)
+
+
+class LayoutTests(unittest.TestCase):
+    def test_benchmark_files_and_scheduler_sources_have_separate_roots(self):
+        directory = Path(bench.__file__).resolve().parent
+        self.assertEqual(catalog.PATH, directory / "benchmarks.toml")
+        self.assertEqual(config.DEFAULT, directory / "environment.toml")
+        self.assertEqual(results.ROOT, directory / "results")
+        self.assertEqual(runner.REPO, directory.parent)
+        for source in runner.SOURCES:
+            self.assertTrue((runner.REPO / source).is_file(), source)
+
+    def test_preview_from_either_directory(self):
+        def preview(cwd, script):
+            return subprocess.check_output(
+                [sys.executable, script, "run", "--suite", "full", "--dry-run"],
+                cwd=cwd, text=True)
+
+        plan = preview(BENCHMARK_DIR, "bench.py")
+        self.assertIn("tpcc_8", plan)
+        self.assertEqual(plan, preview(runner.REPO, "benchmark/bench.py"))
 
 
 class WorkloadTests(unittest.TestCase):
@@ -112,7 +133,7 @@ class WorkloadTests(unittest.TestCase):
             src = Path(tmp) / "config.xml"
             src.write_text(xml)
             with patch.object(client, "CONFIG", src), patch.object(client, "JAR", src):
-                site = config.load(runner.REPO / "environment.example.toml")
+                site = config.load(BENCHMARK_DIR / "environment.example.toml")
                 cfg = dict(workload(), endpoint=site.endpoint())
                 a, info = client.configure(cfg, "trial_a")
                 b, other = client.configure(cfg, "trial_b")

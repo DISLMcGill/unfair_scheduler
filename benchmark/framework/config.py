@@ -6,7 +6,9 @@ from pathlib import Path
 import re
 import tomllib
 
-DEFAULT = Path(__file__).resolve().parents[1] / "environment.toml"
+from . import BENCHMARK_DIR
+
+DEFAULT = BENCHMARK_DIR / "environment.toml"
 
 
 def section(data, key, allowed):

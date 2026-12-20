@@ -11,9 +11,9 @@ import statistics
 import subprocess
 from tempfile import TemporaryDirectory
 
-from . import runner
+from . import BENCHMARK_DIR, runner
 
-ROOT = runner.REPO / "benchmark_results"
+ROOT = BENCHMARK_DIR / "results"
 
 
 def now():

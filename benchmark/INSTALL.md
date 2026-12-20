@@ -3,12 +3,12 @@
 You'll run PostgreSQL and the scheduler on one Linux machine (the **server**)
 and BenchBase on another (the **client**). The server tells the client when
 to start a trial over SSH. BenchBase connects back to PostgreSQL to run the
-transactions. The [framework overview](../benchmark/README.md) shows how the
+transactions. The [framework overview](README.md) shows how the
 pieces fit together.
 
-Use the same Git revision on both machines. Run the commands below from the
-root of the repository. You only need to set up the containers and load the
-data once. After that, you can run every experiment from the server.
+Use the same Git revision on both machines. You only need to set up the
+containers and load the data once. After that, you can run every experiment
+from the server.
 
 ## Before you start
 
@@ -19,9 +19,10 @@ data once. After that, you can run every experiment from the server.
 | Client | An SSH account the server can reach without a password prompt. BenchBase, Java and the Python runtime for trials come with the client image. |
 
 For UFS, install `pkg-config` and the development packages for libbpf and
-libnuma. Follow the [build instructions](../README.md#build-instructions)
-through `make build`. The loader needs noninteractive sudo. Leave the
-scheduler stopped so the runner can start it for each trial.
+libnuma on the server. From the repository root, follow the scheduler
+[build instructions](../README.md#build-instructions) through `make build`.
+The loader needs noninteractive sudo. Leave the scheduler stopped so the
+runner can start it for each trial.
 
 Choose an idle server. UFS affects every process on the host while it's
 attached. The PostgreSQL container shares the host's network, PID and cgroup
@@ -40,9 +41,11 @@ Leave space for the database and results to grow as you run experiments.
 
 ## 1. Configure both hosts
 
-On each machine, make a local copy of the example configuration.
+On both hosts, start at the repository root and make a local copy of the
+example configuration. Run the rest of this guide from `benchmark/`.
 
 ```bash
+cd benchmark
 cp environment.example.toml environment.toml
 ```
 
@@ -128,8 +131,8 @@ python3 bench.py run tpcc_8 --scheduler eevdf --repeat 1
 ```
 
 Trials write to the database, including during warmup. Keep the server's
-`benchmark_results/` directory and both Docker volumes. See the
-[benchmarking guide](../BENCHMARKING.md) for UFS and RR runs, paired
+`results/` directory and both Docker volumes. See the
+[benchmark README](README.md#run-a-benchmark) for UFS and RR runs, paired
 comparisons and saved baselines.
 
 ## Troubleshooting

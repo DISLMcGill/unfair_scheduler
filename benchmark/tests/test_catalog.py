@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 import bench
-from benchmark import catalog, results, runner, topology
+from framework import catalog, results, runner, topology
 
 
 class CatalogTests(unittest.TestCase):
@@ -260,7 +260,7 @@ both = ["small", "large"]
         self.assertFalse(results.ROOT.exists())
 
     def test_resume_repeats_only_interrupted_pair(self):
-        from benchmark import study
+        from framework import study
         with patch.object(runner, "check", return_value={"kernel": "test"}), \
              patch.object(results, "experiment", side_effect=["one", "two", "three",
                                                              RuntimeError("stopped")]):

@@ -17,7 +17,7 @@ results/
 __pycache__/
 .pytest_cache/
 
-# Local benchmark deployment and measurements
+# Keep settings and results from earlier root-level installations private
 /environment.toml
 /environment/.env
 /environment/secrets/

@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch, MagicMock
 
-from benchmark import client, config, diagnostics, probes, runner, server
+from framework import client, config, diagnostics, probes, runner, server
 from environment import configure
 from environment.client import client as bootstrap
 

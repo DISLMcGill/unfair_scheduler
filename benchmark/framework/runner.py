@@ -13,11 +13,10 @@ import sys
 import threading
 import time
 
-from . import config
+from . import BENCHMARK_DIR, FRAMEWORK_DIR, config
 from .server import cpu_mask
 
-BASE = Path(__file__).resolve().parent
-REPO = BASE.parent
+REPO = BENCHMARK_DIR.parent
 SCX = Path("/sys/kernel/sched_ext")
 CG = Path("/sys/fs/cgroup/parent")
 GROUPS = ("hw", "lw")
@@ -46,8 +45,8 @@ def helper(side, cfg, token=None):
             json.dumps(cfg, separators=(",", ":"))]
     if token:
         cmd.append(token)
-    probes = (BASE / "probes.py").read_text() if cfg.get("instrument") else ""
-    code = json.dumps(probes + "\n" + (BASE / f"{side}.py").read_text()) + "\n"
+    probes = (FRAMEWORK_DIR / "probes.py").read_text() if cfg.get("instrument") else ""
+    code = json.dumps(probes + "\n" + (FRAMEWORK_DIR / f"{side}.py").read_text()) + "\n"
     return (cmd if server else site.ssh_command() + [shlex.join(cmd)]), code
 
 
@@ -67,7 +66,7 @@ def check(cfg):
         for executable in ("make", "clang", "bpftool", "sudo", "pkg-config"):
             require(shutil.which(executable), f"Missing {executable}")
         require((REPO / "vmlinux.h").exists() and (REPO / kernel_dir()).is_dir(),
-                "Missing build headers. See README.md")
+                "Missing build headers. See the scheduler build instructions in ../README.md")
         sp.run(["sudo", "-n", "true"], timeout=5, check=True)
     require(sp.check_output(["docker", "inspect", "-f", "{{.HostConfig.PidMode}}",
                              site.server_container], timeout=10, text=True).strip() == "host",
