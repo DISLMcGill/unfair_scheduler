@@ -10,8 +10,8 @@ import time
 import pytest
 
 from ufs import limits, skip
-from ufs.load import BUSY, Procs, affinity_hopper, busy_loops, nproc, require, stress_ng
-from ufs.measure import Window
+from ufs.load import BUSY, Procs, affinity_hopper, busy, busy_loops, nproc, require, stress_ng
+from ufs.measure import SchedStat, Window
 
 
 @pytest.mark.quick
@@ -65,6 +65,53 @@ def test_kthreads_run_under_rt_saturation(scheduler, layout, record_property):
         waited = time.monotonic() - t0
     record_property("grace_period_s", round(waited, 3))
     assert ok, f"no RCU grace period in {waited:.1f}s of RT saturation: kernel threads starve"
+
+
+@pytest.mark.long
+def test_rt_saturation_beyond_watchdog(scheduler, layout):
+    """RT busy loops on every CPU for longer than the kernel's 30 s limit.
+    Kernel threads (sched_ext watchdog worker, RCU) must keep running, and
+    starved BK tasks must be touched in time."""
+    with busy_loops(layout.hw, nproc()):
+        end = time.monotonic() + limits.SATURATION_S
+        while time.monotonic() < end:
+            time.sleep(1)
+            scheduler.assert_healthy("during RT saturation")
+
+
+@pytest.mark.long
+def test_starvation_guard(scheduler, layout, record_property):
+    """RT busy loops saturate all CPUs for UFS_GUARD_DUR_S (default 120 s),
+    far beyond the kernel's 30 s limit. The scheduler is not ejected, and a
+    starved BK busy loop is touched but gets no real CPU time."""
+    dur = limits.GUARD_DUR_S
+    bk_loop, rt = Procs(), Procs()
+    try:
+        bk_loop.start(layout.bk, BUSY)
+        bk_loop.wait_in(layout.bk)
+        pid = bk_loop.pids[0]
+        guard0 = scheduler.counters()["STARVE"]
+
+        rt.start(layout.hw, busy(dur + 300), nproc())
+        t_start = time.monotonic()
+        time.sleep(1)
+        before = SchedStat.of(pid)
+        while time.monotonic() - t_start < dur:
+            time.sleep(1)
+            scheduler.assert_healthy(f"{time.monotonic() - t_start:.0f}s into the saturation")
+        after = SchedStat.of(pid)
+        guard1 = scheduler.counters()["STARVE"]
+        rt.stop()
+
+        touches = guard1["touch"] - guard0["touch"]
+        record_property("touches", touches)
+        d = after - before
+        record_property("BK loop during saturation", str(d))
+        assert d.cpu_ns / 1000 < limits.STARVED_CPU_US, f"the BK loop ran during RT saturation: {d}"
+        assert touches > 0, "the starvation guard touched no task"
+    finally:
+        rt.stop()
+        bk_loop.stop()
 
 
 @pytest.mark.long

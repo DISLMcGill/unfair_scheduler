@@ -17,6 +17,14 @@ const volatile u64 task_slice_ns;
 const volatile s32 cpu_numa_node[MAX_CPUS];
 const volatile u32 loader_tgid;	/* the loader process, time-sensitive */
 
+const volatile u32 starve_guard_ms = 10000;	/* starvation guard threshold, 0 = off */
+u64 hz_jiffies0, hz_ms0;	/* kernel_hz(): jiffies and time at init */
+
+#define GUARD_TICK_NS		(5000ULL * 1000 * 1000)	/* timer period; touch by threshold + 5 s */
+#define GUARD_SCAN_MAX		4096	/* tasks inspected per DSQ and tick */
+#define GUARD_MAX_TOUCH		1024	/* tasks touched per tick */
+#define GUARD_MAX_CGROUPS	16384	/* cgroups inspected per tick */
+
 /*
  * scx_bpf_dsq_move_to_local() gained @enq_flags in Linux 7.1 as the new kfunc
  * scx_bpf_dsq_move_to_local___v2(), and the compat macro of
@@ -96,6 +104,11 @@ struct cpu_ctx {
     u32 rt_claim_pid;  // 0 = free, else pid that reserved this cpu for RT
     u64 rt_assigned_cnt; // stable RT task assignments targeting this CPU
 
+    /* starvation guard: BK tasks inserted into this CPU's local DSQ */
+    u32 bk_local_nr;    // BK tasks queued in the local DSQ by select_cpu()
+    u64 bk_local_since; // since when the oldest of them waits (ns)
+    u32 guard_no_head;  // RT tasks must not jump ahead of them (SCX_ENQ_HEAD)
+
 #if DEBUG
     u64  first_move_ts;         // when we successfully moved that DSQ to local
 #endif
@@ -165,10 +178,16 @@ struct task_ctx {
     u32     pi_waiter_cnt;  // RT waiters currently boosting this task
 
     u64     current_cgid;
+#endif
 
     u8      cgrp_rt_class;  // base class from cgroup membership
     u8      rt_class;       // effective class, including PI promotion
-#endif
+
+    /* starvation guard */
+    u8      starve_touch;   // moved by the guard: preempt as soon as it runs
+    u8      bk_local;       // queued in a local DSQ by select_cpu()
+    u32     starve_cpu;     // CPU whose pending BK slot the guard took
+    u32     bk_local_cpu;   // CPU whose local DSQ holds the task
 
 #if WEIGHTED_FALLBACK_DSQ
     /* Keep the fallback flags together before the aligned counters. */
@@ -2114,6 +2133,9 @@ static __always_inline s32 try_wake_assigned_rt(struct task_struct *p,
     taskc->rt_cpu = cpu;
     taskc->sel_cpu = nr_cpus;
     stat_inc(STAT_DIRECT_RT);
+    /* starvation guard: queue behind starved local BK tasks */
+    if (target->guard_no_head)
+        flags &= ~SCX_ENQ_HEAD;
     scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, task_slice_ns, flags);
     return cpu;
 }
@@ -2190,6 +2212,111 @@ static __always_inline void kthread_enqueue(struct task_struct *p,
         enq_flags |= SCX_ENQ_HEAD | SCX_ENQ_PREEMPT;
 
     scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, task_slice_ns, enq_flags);
+}
+
+/* Starvation guard: a BK task runnable for starve_guard_ms is switched in and
+ * preempted before it runs an instruction of its own, which resets the 30 s watchdog. */
+struct guard_timer_val {
+    struct bpf_timer t;
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, u32);
+    __type(value, struct guard_timer_val);
+} guard_timer SEC(".maps");
+
+/*
+ * HZ, measured since init: an extern CONFIG_HZ fails the load where the kernel config is missing.
+ * Rounded down, and the smallest HZ (100) in the first second: the guard fires early, never late.
+ */
+static __always_inline u64 kernel_hz(void)
+{
+    u64 ms = bpf_ktime_get_ns() / (1000 * 1000) - hz_ms0;
+    u64 j = bpf_jiffies64() - hz_jiffies0;
+
+    if (ms < 1000 || j <= 100)
+        return 100;
+    return (j - 1) * 1000 / ms;
+}
+
+static __always_inline u64 guard_thresh_jiffies(void)
+{
+    return (u64)starve_guard_ms * kernel_hz() / 1000;
+}
+
+/* The kernel watchdog's own clock: jiffies since the task became runnable. */
+static __always_inline bool guard_is_starved(struct task_struct *p)
+{
+    u64 waited = bpf_jiffies64() - (u64)p->scx.runnable_at;
+
+    return starve_guard_ms && (s64)waited >= (s64)guard_thresh_jiffies();
+}
+
+static __always_inline void guard_touch(struct task_ctx *taskc, u32 cpu)
+{
+    taskc->starve_touch = 1;	/* stopping(): no vtime charge */
+    stat_inc(STAT_STARVE_TOUCH);
+    scx_bpf_kick_cpu(cpu, SCX_KICK_PREEMPT);
+}
+
+static __always_inline void bk_local_inc(struct task_ctx *taskc,
+                                         struct cpu_ctx *cpuc, u32 cpu)
+{
+    if (taskc->bk_local)
+        return;
+    taskc->bk_local = 1;
+    taskc->bk_local_cpu = cpu;
+    if (__sync_fetch_and_add(&cpuc->bk_local_nr, 1) == 0)
+        cpuc->bk_local_since = scx_bpf_now();
+}
+
+/* left the local DSQ select_cpu() put it in; returns whether the guard flagged that CPU */
+static __always_inline bool bk_local_dec(struct task_ctx *taskc)
+{
+    struct cpu_ctx *lc;
+    bool flagged;
+
+    if (!taskc->bk_local)
+        return false;
+    taskc->bk_local = 0;
+
+    lc = find_cpu_ctx(taskc->bk_local_cpu);
+    if (!lc)
+        return false;
+
+    flagged = lc->guard_no_head;
+    u32 old = __sync_fetch_and_sub(&lc->bk_local_nr, 1);
+    if (old == 0)
+        __sync_fetch_and_add(&lc->bk_local_nr, 1);
+    else if (old == 1)
+        lc->guard_no_head = 0;
+    return flagged;
+}
+
+/* The task left a local DSQ without running: undo the guard's bookkeeping. */
+static __always_inline void guard_forget(struct task_ctx *taskc)
+{
+    if (taskc->starve_touch) {
+        struct cpu_ctx *c = find_cpu_ctx(taskc->starve_cpu);
+
+        taskc->starve_touch = 0;
+        if (c)
+            cnt_dec_pending(c, taskc->starve_cpu, 0, 0);
+    }
+    bk_local_dec(taskc);
+}
+
+static __always_inline s32 guard_pick_cpu(struct task_struct *p)
+{
+    s32 cpu = scx_bpf_task_cpu(p);
+
+    if (cpu >= 0 && (u32)cpu < nr_cpus && bpf_cpumask_test_cpu(cpu, p->cpus_ptr))
+        return cpu;
+
+    cpu = bpf_cpumask_any_distribute(p->cpus_ptr);
+    return (u32)cpu < nr_cpus ? cpu : -1;
 }
 
 s32 BPF_STRUCT_OPS(select_cpu, struct task_struct *p, s32 prev_cpu, u64 wake_flags)
@@ -2277,6 +2404,9 @@ s32 BPF_STRUCT_OPS(select_cpu, struct task_struct *p, s32 prev_cpu, u64 wake_fla
             u64 rt_flags = SCX_ENQ_CPU_SELECTED;
             if (is_idle || can_kick || (is_behind && !pi_block_preempt))
                 rt_flags = rt_flags | SCX_ENQ_HEAD | SCX_ENQ_PREEMPT;
+            /* starvation guard: queue behind starved local BK tasks */
+            if (tgtc && tgtc->guard_no_head)
+                rt_flags &= ~SCX_ENQ_HEAD;
 
             scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | tgt, task_slice_ns, rt_flags);
 
@@ -2330,6 +2460,7 @@ s32 BPF_STRUCT_OPS(select_cpu, struct task_struct *p, s32 prev_cpu, u64 wake_fla
                 taskc->fallback_weighted = 0;
 #endif
 				scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, SCX_SLICE_DFL, 0);
+				bk_local_inc(taskc, cpuc, cpu);	/* starvation guard */
             }
 			else
 			{
@@ -2436,6 +2567,100 @@ static bool dispatch_partition(u32 cpu, struct cpu_ctx *cpuc)
 }
 #endif
 
+/* per-tick limits, in .bss so the verifier sees unknown values and the loops converge */
+static u32 guard_budget;	/* touches left in this tick */
+static u32 guard_steps;		/* tasks inspected in the current DSQ */
+static u32 guard_ncgrp;		/* cgroups inspected in this tick */
+
+/* Touch the starved tasks of one DSQ. */
+static __always_inline void guard_scan_dsq(u64 dsq_id)
+{
+    struct task_struct *p;
+
+    if (!guard_budget || scx_bpf_dsq_nr_queued(dsq_id) <= 0)
+        return;
+
+    guard_steps = 0;
+    bpf_for_each(scx_dsq, p, dsq_id, 0) {
+        struct task_ctx *taskc;
+        struct cpu_ctx *dstc;
+        s32 cpu;
+
+        if (++guard_steps > GUARD_SCAN_MAX || !guard_budget)
+            break;
+        if (!guard_is_starved(p))
+            continue;
+
+        taskc = bpf_task_storage_get(&task_ctx, p, 0, 0);
+        if (!taskc || taskc->rt_class)
+            continue;
+
+        cpu = guard_pick_cpu(p);
+        if (cpu < 0)
+            continue;
+        dstc = find_cpu_ctx(cpu);
+        if (!dstc)
+            continue;
+
+        /* before the move: the task may run on @cpu at once */
+        taskc->starve_touch = 1;
+        taskc->starve_cpu = cpu;
+        cnt_inc_pending(dstc, cpu);
+
+        if (scx_bpf_dsq_move(BPF_FOR_EACH_ITER, p, SCX_DSQ_LOCAL_ON | cpu,
+                             SCX_ENQ_HEAD | SCX_ENQ_PREEMPT)) {
+            guard_budget--;
+            stat_inc(STAT_STARVE_GUARD);
+        } else {
+            taskc->starve_touch = 0;
+            cnt_dec_pending(dstc, cpu, 0, 0);
+        }
+    }
+}
+
+static int starve_guard_timerfn(void *map, int *key, struct guard_timer_val *val)
+{
+    struct cgroup_subsys_state *pos;
+    struct cgroup *root;
+    u64 now = scx_bpf_now();
+    u64 guard_ns = (u64)starve_guard_ms * 1000 * 1000;
+    u32 i;
+
+    /* BK tasks in local DSQs: let them get ahead of RT tasks, see above */
+    bpf_for(i, 0, nr_cpus) {
+        struct cpu_ctx *cpuc = find_cpu_ctx(i);
+
+        if (cpuc && cpuc->bk_local_nr &&
+            now - cpuc->bk_local_since >= guard_ns)
+            cpuc->guard_no_head = 1;
+    }
+
+    guard_budget = GUARD_MAX_TOUCH;
+    guard_ncgrp = 0;
+    guard_scan_dsq(FALLBACK_DSQ);
+#if LOCAL_PARTITIONS
+    bpf_for(i, 0, FALLBACK_PARTS)
+        guard_scan_dsq(fallback_id(i));
+#endif
+
+    /* the DSQ of every cgroup, ID = cgroup ID (cgroup_init()) */
+    root = bpf_cgroup_from_id(1);
+    if (root) {
+        bpf_rcu_read_lock();
+        bpf_for_each(css, pos, &root->self, BPF_CGROUP_ITER_DESCENDANTS_PRE) {
+            if (++guard_ncgrp > GUARD_MAX_CGROUPS || !guard_budget)
+                break;
+            guard_scan_dsq(pos->cgroup->kn->id);
+        }
+        bpf_rcu_read_unlock();
+        bpf_cgroup_release(root);
+    }
+
+    if (bpf_timer_start(&val->t, GUARD_TICK_NS, 0))
+        scx_bpf_error("starve_guard_timerfn: bpf_timer_start() failed");
+    return 0;
+}
+
 void BPF_STRUCT_OPS(enqueue, struct task_struct *p, u64 enq_flags)
 {
     struct task_ctx *taskc;
@@ -2450,6 +2675,7 @@ void BPF_STRUCT_OPS(enqueue, struct task_struct *p, u64 enq_flags)
     }
 
     /* requeued before it ran (affinity, nice, policy, cpuset change): take back its count */
+    guard_forget(taskc);
     cnt_release(taskc, p->pid, 0);
 
     if (is_kthread(p)) {
@@ -2536,6 +2762,9 @@ void BPF_STRUCT_OPS(enqueue, struct task_struct *p, u64 enq_flags)
 
         if ( is_idle || can_kick || is_behind ) 
             rt_flags = rt_flags | SCX_ENQ_HEAD | SCX_ENQ_PREEMPT;
+        /* starvation guard: queue behind starved local BK tasks */
+        if (tgtc && tgtc->guard_no_head)
+            rt_flags &= ~SCX_ENQ_HEAD;
         
 #if WEIGHTED_FALLBACK_DSQ
         taskc->fallback_weighted = 0;
@@ -2779,6 +3008,11 @@ void BPF_STRUCT_OPS(running, struct task_struct *p)
 
     if (taskc) {
         taskc->last_cpu = cpu;
+
+        /* starvation guard: touch a task the timer moved, or a BK task leaving a flagged CPU */
+        bool guard_flagged = bk_local_dec(taskc);
+        if (taskc->starve_touch || (guard_flagged && !rt_class))
+            guard_touch(taskc, cpu);
         
         if (counted_cpu(taskc) == nr_cpus)
         {
@@ -2873,6 +3107,10 @@ void BPF_STRUCT_OPS(stopping, struct task_struct *p, bool runnable)
     rt_class = task_base_rt_class(p, cgc && cgc->rt_class);
 #endif
 
+    /* starvation guard: a touch is not charged, the kick zeroed the slice */
+    bool touched = taskc->starve_touch;
+    taskc->starve_touch = 0;
+
     u64 charged_slice = task_slice_ns;
 #if WEIGHTED_FALLBACK_DSQ
     bool weighted = taskc->fallback_weighted && cgc && !cgc->rt_class;
@@ -2881,6 +3119,8 @@ void BPF_STRUCT_OPS(stopping, struct task_struct *p, bool runnable)
         charged_slice = taskc->fallback_slice_ns;
 #endif
     u64 used = charged_slice > p->scx.slice ? charged_slice - p->scx.slice : 0;
+    if (touched)
+        used = 0;
 
 #if SHARED_FOREGROUND
     /* SCX_ENQ_PREEMPT clears the victim's remaining slice. On shared
@@ -3579,6 +3819,10 @@ s32 BPF_STRUCT_OPS(init_task, struct task_struct *p,
     taskc->last_cpu         = nr_cpus;
     taskc->enq_cgid         = 0;
     taskc->rt_cpu           = nr_cpus;
+    taskc->starve_touch     = 0;
+    taskc->bk_local         = 0;
+    taskc->starve_cpu       = nr_cpus;
+    taskc->bk_local_cpu     = nr_cpus;
 #if LOCK_HINTING
     taskc->pi_boosted_cpu   = nr_cpus;
     taskc->pi_waiter_cnt    = 0;
@@ -3592,10 +3836,8 @@ s32 BPF_STRUCT_OPS(init_task, struct task_struct *p,
     if (!(cgc = find_cgrp_ctx(args->cgroup)))
         return -ENOENT;
 
-#if LOCK_HINTING
     taskc->cgrp_rt_class = task_base_rt_class(p, cgc->rt_class);
     taskc->rt_class = taskc->cgrp_rt_class;
-#endif
 
     #if DEBUG
         char cg_name_buf[32] = {};
@@ -3714,11 +3956,13 @@ void BPF_STRUCT_OPS(cgroup_move, struct task_struct *p,
     leave_fallback(taskc, from_cgc);
 #endif
 
-#if LOCK_HINTING
     taskc->cgrp_rt_class = task_base_rt_class(p, to_cgc->rt_class);
+#if LOCK_HINTING
     if (!taskc->pi_waiter_cnt)
         taskc->rt_class = taskc->cgrp_rt_class;
     taskc->current_cgid = to->kn->id;
+#else
+    taskc->rt_class = taskc->cgrp_rt_class;
 #endif
 
     if (task_base_rt_class(p, to_cgc->rt_class))
@@ -3750,9 +3994,40 @@ s32 BPF_STRUCT_OPS_SLEEPABLE(init)
         }
     }
 #endif
+    struct guard_timer_val *gt;
+    u32 key = 0;
+
     ret = scx_bpf_create_dsq(FALLBACK_DSQ, -1);
-    if (ret)
+    if (ret) {
         scx_bpf_error("init: scx_bpf_create_dsq(FALLBACK_DSQ) failed (%d)", ret);
+        return ret;
+    }
+
+    /* starvation guard; the timer may move tasks, as it runs unlocked */
+    if (!starve_guard_ms)
+        return 0;
+
+    hz_jiffies0 = bpf_jiffies64();
+    hz_ms0 = bpf_ktime_get_ns() / (1000 * 1000);
+
+    gt = bpf_map_lookup_elem(&guard_timer, &key);
+    if (!gt) {
+        scx_bpf_error("init: guard_timer lookup failed");
+        return -ESRCH;
+    }
+    ret = bpf_timer_init(&gt->t, &guard_timer, CLOCK_MONOTONIC);
+    if (ret) {
+        scx_bpf_error("init: bpf_timer_init() failed (%d)", ret);
+        return ret;
+    }
+    ret = bpf_timer_set_callback(&gt->t, starve_guard_timerfn);
+    if (ret) {
+        scx_bpf_error("init: bpf_timer_set_callback() failed (%d)", ret);
+        return ret;
+    }
+    ret = bpf_timer_start(&gt->t, GUARD_TICK_NS, 0);
+    if (ret)
+        scx_bpf_error("init: bpf_timer_start() failed (%d)", ret);
     return ret;
 }
 
@@ -3788,6 +4063,8 @@ void BPF_STRUCT_OPS(exit_task, struct task_struct *p, struct scx_exit_task_args 
 
     if (taskc->rt_cpu < nr_cpus)
         release_rt_cpu_assignment(p, taskc);
+
+    guard_forget(taskc);	/* starvation guard */
 
 #if LOCK_HINTING
     rt_class = taskc->rt_class;

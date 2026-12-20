@@ -15,7 +15,7 @@ from ufs.stats import stat_indices, sum_percpu_dump
 
 pytestmark = pytest.mark.quick
 
-LOADER_OUTPUT = """slice=20.0ms intv=2.0s dump_cgrps=0
+LOADER_OUTPUT = """slice=20.0ms intv=2.0s dump_cgrps=0 starve_guard=10000ms
 [SEQ      3 cpu= 99.8 hweight_gen=17]
 RUNNING     act:    12  deact:     3 global:     0 local:   250
 CGRP ENQ  cache:   100 update:     2   skip:     0  race:     0
@@ -26,6 +26,7 @@ BAD      remove:     0
 RT       direct:     9
 WQ         hint:     3  reuse:     1
 BK    partition:     2
+STARVE   guard:   186  touch:   186
 LOCK HINT drain:     4 fail:     1 msg:     5 conflict:     0 boost:     3 dispatch:     2
 CGRP LAT   name:    hw     RT:     1 weight:   100  enq:     5  dp:     6 dp avg:0.0010  dp max:  0.02 move cnt:     0
 """
@@ -38,6 +39,7 @@ def test_parse_loader_blocks():
     assert b["LOCK HINT"] == {"drain": 4, "fail": 1, "msg": 5, "conflict": 0, "boost": 3, "dispatch": 2}
     assert b["WQ"] == {"hint": 3, "reuse": 1}
     assert b["BK"] == {"partition": 2}
+    assert b["STARVE"] == {"guard": 186, "touch": 186}
     assert b["ENQUEUE"]["wq worker"] == 4 and b["ENQUEUE"]["kthread"] == 77
     assert b["PICK NEXT"]["aff-fail"] == 7
     assert b["CGRP ENQ"]["cache"] == 100
@@ -47,7 +49,8 @@ def test_parse_loader_blocks():
 def test_loader_prints_the_parsed_lines():
     """Every counter line the tests read is printed by the loader in this form."""
     src = (REPO / "scx_weightedcg.c").read_text()
-    for fmt in ('"RT       direct:%6llu\\n"', '"BAD      remove:%6llu\\n"'):
+    for fmt in ('"RT       direct:%6llu\\n"', '"BAD      remove:%6llu\\n"',
+                '"STARVE   guard:%6llu  touch:%6llu\\n"'):
         assert fmt in src, f"loader format changed: {fmt}"
 
 
@@ -55,7 +58,7 @@ def test_stat_indices_match_header():
     idx = stat_indices(REPO / "scx_weightedcg.h")
     assert idx["STAT_ACT"] == 0
     assert "STAT_NR" not in idx
-    for name in ("STAT_BAD_REMOVAL", "STAT_DIRECT_RT", "STAT_LOCK_HINT_BOOST"):
+    for name in ("STAT_BAD_REMOVAL", "STAT_DIRECT_RT", "STAT_STARVE_GUARD", "STAT_STARVE_TOUCH"):
         assert name in idx
     assert sorted(idx.values()) == list(range(len(idx)))
 

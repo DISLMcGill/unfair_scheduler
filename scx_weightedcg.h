@@ -50,6 +50,8 @@ enum stat_idx {
 	STAT_WQ_HINT,
 	STAT_WQ_REUSE,
 	STAT_PARTITION,
+	STAT_STARVE_GUARD,		/* starved BK tasks moved by the guard timer */
+	STAT_STARVE_TOUCH,		/* starved BK tasks switched in and preempted at once */
 
 #if LOCK_HINTING
 	STAT_LOCK_HINT_DRAIN,

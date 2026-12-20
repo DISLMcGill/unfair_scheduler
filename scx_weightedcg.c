@@ -15,8 +15,8 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
-#if LOCK_HINTING
 #include <errno.h>
+#if LOCK_HINTING
 #include <sys/stat.h>
 #endif
 
@@ -30,10 +30,10 @@ const char help_fmt[] =
 "\n"
 "See the top-level comment in .bpf.c for more details.\n"
 "\n"
-"Usage: %s [-s SLICE_US] [-i INTERVAL] [-v]\n"
+"Usage: %s [-G GUARD_MS] [-v]\n"
 "\n"
-"  -s SLICE_US   Override slice duration\n"
-"  -i INTERVAL   Report interval\n"
+"  -G GUARD_MS   Starvation guard: touch a BK task that has been runnable for\n"
+"                GUARD_MS (default 10000, max 20000, 0 = off)\n"
 "  -v            Print libbpf debug messages\n"
 "  -h            Display this help and exit\n";
 
@@ -269,6 +269,29 @@ int main(int argc, char **argv)
 	unsigned long seq = 0;
 	__s32 opt;
 	__u64 ecode;
+	unsigned long starve_guard_ms = 10000;
+
+	while ((opt = getopt(argc, argv, "G:vh")) != -1) {
+		char *end;
+
+		switch (opt) {
+		case 'G':
+			errno = 0;
+			starve_guard_ms = strtoul(optarg, &end, 0);
+			/* the kernel ejects at 30 s; an empty value is no number, not 0 */
+			if (errno || end == optarg || *end || starve_guard_ms > 20000) {
+				fprintf(stderr, "-G: expected 0..20000 ms\n");
+				return 1;
+			}
+			break;
+		case 'v':
+			verbose = true;
+			break;
+		default:
+			fprintf(stderr, help_fmt, basename(argv[0]));
+			return opt != 'h';
+		}
+	}
 
 	assert( 0 == system("./clear_traces.sh") );
 
@@ -282,16 +305,17 @@ restart:
 	assert(skel->rodata->nr_cpus > 0);
 	assert(skel->rodata->nr_cpus <= MAX_CPUS);
 	skel->rodata->loader_tgid = getpid();
+	skel->rodata->starve_guard_ms = starve_guard_ms;
 	init_cpu_numa_nodes(skel);
 
 	skel->rodata->cgrp_slice_ns = __COMPAT_ENUM_OR_ZERO("scx_public_consts", "SCX_SLICE_DFL");
     skel->rodata->task_slice_ns = __COMPAT_ENUM_OR_ZERO("scx_public_consts", "SCX_SLICE_DFL");
 
 
-	printf("slice=%.1lfms intv=%.1lfs dump_cgrps=%d",
+	printf("slice=%.1lfms intv=%.1lfs dump_cgrps=%d starve_guard=%lums",
 	       (double)skel->rodata->task_slice_ns / 1000000.0,
 	       (double)intv_ts.tv_sec + (double)intv_ts.tv_nsec / 1000000000.0,
-	       dump_cgrps);
+	       dump_cgrps, starve_guard_ms);
 
 	SCX_OPS_LOAD(skel, weightedcg_ops, scx_weightedcg_bpf, uei);
 	link = SCX_OPS_ATTACH(skel, weightedcg_ops, scx_weightedcg_bpf);
@@ -355,6 +379,9 @@ restart:
 		printf("RT       direct:%6llu\n", stats[STAT_DIRECT_RT]);
 		printf("WQ         hint:%6llu  reuse:%6llu\n", stats[STAT_WQ_HINT], stats[STAT_WQ_REUSE]);
 		printf("BK    partition:%6llu\n", stats[STAT_PARTITION]);
+		printf("STARVE   guard:%6llu  touch:%6llu\n",
+		       acc_stats[STAT_STARVE_GUARD],
+		       acc_stats[STAT_STARVE_TOUCH]);
 
 #if LOCK_HINTING
 		printf("LOCK HINT drain:%6llu fail:%6llu msg:%6llu conflict:%6llu boost:%6llu dispatch:%6llu\n",
