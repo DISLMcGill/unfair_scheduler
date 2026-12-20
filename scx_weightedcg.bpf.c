@@ -2325,6 +2325,28 @@ static __always_inline s32 guard_pick_cpu(struct task_struct *p)
     return (u32)cpu < nr_cpus ? cpu : -1;
 }
 
+#if RT_VTIME
+/*
+ * Is @p behind the RT tasks of the CPU of @tgtc in RT vtime? Such a task is
+ * queued at the head of the local DSQ.
+ *
+ * The lag is bounded to one slice first, as enqueue() does for BK tasks.
+ * Without the bound, a task that lags far behind,
+ * for example a new task next to RT tasks that ran for minutes, stays behind for
+ * that long and keeps getting ahead of every task queued at the tail.
+ */
+static __always_inline bool rt_vtime_behind(struct task_struct *p,
+                                            struct cpu_ctx *tgtc)
+{
+    u64 now_v = __sync_fetch_and_add(&tgtc->rt_vtime_now, 0);
+
+    if (time_before(p->scx.dsq_vtime, now_v - task_slice_ns))
+        p->scx.dsq_vtime = now_v - task_slice_ns;
+
+    return time_delta(now_v, p->scx.dsq_vtime) > 0;
+}
+#endif
+
 s32 BPF_STRUCT_OPS(select_cpu, struct task_struct *p, s32 prev_cpu, u64 wake_flags)
 {
     bool is_idle = false;
@@ -2394,13 +2416,9 @@ s32 BPF_STRUCT_OPS(select_cpu, struct task_struct *p, s32 prev_cpu, u64 wake_fla
                 if ( !is_idle && !can_kick )
                 {
                     // Determine if task should be enqueued at head or not
-                    u64 now_v = __sync_fetch_and_add(&tgtc->rt_vtime_now, 0);
-                    u64 tv    = p->scx.dsq_vtime;
-    
-                    s64 d = time_delta(now_v, tv);   // signed
-                    is_behind = d > 0;
-    
-                     log("\tenqueue: pid %d cpu %u behind=%d (now_v=%llu, dsd_vtime=%llu, d=%lld)", cgc->rt_class, p->pid, tgt, is_behind, now_v, tv, d);
+                    is_behind = rt_vtime_behind(p, tgtc);
+
+                    log("\tselect_cpu: pid %d cpu %u behind=%d (dsq_vtime=%llu)", cgc->rt_class, p->pid, tgt, is_behind, p->scx.dsq_vtime);
                 }
                 #endif
                 
@@ -2408,6 +2426,7 @@ s32 BPF_STRUCT_OPS(select_cpu, struct task_struct *p, s32 prev_cpu, u64 wake_fla
             }
 
             u64 rt_flags = SCX_ENQ_CPU_SELECTED;
+            /* a waking task that is behind may preempt (not on re-enqueue) */
             if (is_idle || can_kick || (is_behind && !pi_block_preempt))
                 rt_flags = rt_flags | SCX_ENQ_HEAD | SCX_ENQ_PREEMPT;
             /* starvation guard: queue behind starved local BK tasks */
@@ -2750,13 +2769,9 @@ void BPF_STRUCT_OPS(enqueue, struct task_struct *p, u64 enq_flags)
             if ( !is_idle && !can_kick )
             {
                 // Determine if task should be enqueued at head or not
-                u64 now_v = __sync_fetch_and_add(&tgtc->rt_vtime_now, 0);
-                u64 tv    = p->scx.dsq_vtime;
+                is_behind = rt_vtime_behind(p, tgtc);
 
-                s64 d = time_delta(now_v, tv);   // signed
-                is_behind = d > 0;
-
-                log("\tenqueue: pid %d cpu %u behind=%d (now_v=%llu, dsd_vtime=%llu, d=%lld)", cgc->rt_class, p->pid, tgt, is_behind, now_v, tv, d);
+                log("\tenqueue: pid %d cpu %u behind=%d (dsq_vtime=%llu)", cgc->rt_class, p->pid, tgt, is_behind, p->scx.dsq_vtime);
             }
             #endif
 
@@ -2766,8 +2781,18 @@ void BPF_STRUCT_OPS(enqueue, struct task_struct *p, u64 enq_flags)
         // Task direct enqueue 
         u64 rt_flags = enq_flags | SCX_ENQ_CPU_SELECTED;// | SCX_ENQ_HEAD; //| SCX_ENQ_PREEMPT;
 
-        if ( is_idle || can_kick || is_behind ) 
+        if ( is_idle || can_kick )
             rt_flags = rt_flags | SCX_ENQ_HEAD | SCX_ENQ_PREEMPT;
+        else if ( is_behind ) {
+            /*
+             * A task that was just preempted or used up its slice must not
+             * preempt in turn, or two behind tasks preempt each other forever.
+             * Only a waking task may preempt.
+             */
+            rt_flags = rt_flags | SCX_ENQ_HEAD;
+            if (enq_flags & SCX_ENQ_WAKEUP)
+                rt_flags = rt_flags | SCX_ENQ_PREEMPT;
+        }
         /* starvation guard: queue behind starved local BK tasks */
         if (tgtc && tgtc->guard_no_head)
             rt_flags &= ~SCX_ENQ_HEAD;
