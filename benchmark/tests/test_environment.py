@@ -36,6 +36,8 @@ class SiteTests(unittest.TestCase):
 
     def test_alias_default_and_connection_override(self):
         alias = config.load()
+        self.assertFalse(alias.local)
+        self.assertEqual(alias.compose()["DB_LISTEN_ADDRESSES"], "*")
         self.assertEqual(alias.ssh_command()[-1], "loadhost")
         self.assertTrue(set(["-i", "-p", "-l"]).isdisjoint(alias.ssh_command()))
         self.path.write_text(BASE + '[client.ssh]\nuser="driver"\nidentity_file="~/.ssh/my key"\nport=2200')
@@ -54,6 +56,53 @@ class SiteTests(unittest.TestCase):
         self.path.write_text(BASE.replace("db.test", "different.test"))
         with self.assertRaisesRegex(RuntimeError, "changed"):
             runner.helper("client", cfg)
+
+    def test_local_deployment_uses_only_loopback(self):
+        for data in ['[client]\nmode="local"', BASE.replace("[client]", '[client]\nmode="local"')]:
+            self.path.write_text(data)
+            site = config.load()
+            self.assertTrue(site.local)
+            self.assertEqual(site.endpoint()["host"], "127.0.0.1")
+            self.assertEqual(site.compose()["DB_HOST"], "127.0.0.1")
+            self.assertEqual(site.compose()["DB_LISTEN_ADDRESSES"], "127.0.0.1")
+            self.assertEqual(site.compose()["DB_CLIENT_CIDR"], "127.0.0.1/32")
+            with self.assertRaisesRegex(ValueError, "does not use SSH"):
+                site.ssh_command()
+
+    def test_local_preflight_and_trials_use_docker_without_ssh(self):
+        self.path.write_text(BASE.replace("[client]", '[client]\nmode="local"'))
+        cfg = dict(scheduler="eevdf", cpus=[0], client_cpus=[1])
+        reply = '{"details":{},"instance":"a"}'
+        with patch.object(runner, "check_idle"), patch.object(runner, "read", return_value="0"), \
+                patch.object(runner.shutil, "which", side_effect=lambda exe: exe == "docker"), \
+                patch.object(runner.sp, "check_output", side_effect=["host", reply, reply]) as run, \
+                redirect_stdout(io.StringIO()):
+            cfg.update(runner.check(cfg))
+            for call, name in zip(run.call_args_list[1:], ("my-db", "my-load"), strict=True):
+                cmd = call.args[0]
+                self.assertEqual(cmd[:2], ["docker", "exec"])
+                self.assertIn(name, cmd)
+            cmd, _ = runner.helper("client", cfg, "token")
+            self.assertEqual(cmd[:2], ["docker", "exec"])
+            self.assertIn("my-load", cmd)
+            self.assertEqual(cmd[-1], "token")
+            self.path.write_text(BASE)
+            with self.assertRaisesRegex(RuntimeError, "Client mode changed"):
+                runner.check(cfg)
+
+    def test_client_affinity_is_local_and_checked_before_launch(self):
+        cfg = dict(cpus=[0, 2])
+        with patch.object(client.os, "sched_setaffinity") as pin, \
+                patch.object(client.os, "sched_getaffinity", return_value={1, 3}):
+            client.pin_client(cfg)
+            for invalid in ([], [1, 2]):
+                with self.assertRaisesRegex(RuntimeError, "separate"):
+                    client.pin_client(dict(cfg, client_cpus=invalid))
+            pin.assert_not_called()
+            client.pin_client(dict(cfg, client_cpus=[1, 3]))
+            pin.assert_called_once_with(0, {1, 3})
+            with self.assertRaisesRegex(RuntimeError, "cannot use all"):
+                client.pin_client(dict(cfg, client_cpus=[1, 3, 5]))
 
     def test_reject_stale_jdbc_target_and_wrong_instances(self):
         url = bootstrap.render(dict(host="db.test", port=55487, user="experiment",
@@ -94,6 +143,8 @@ class SiteTests(unittest.TestCase):
 
     def test_reject_misconfiguration(self):
         for s in [BASE.replace("loadhost", "-Fconfig"), BASE.replace("my-load", "foo;echo"),
+                  '[client]\nmode="localhost"',
+                  '[client]\nmode="local"\ncontainer="ufs-postgres"',
                   BASE.replace("55487", "true"), BASE.replace("55487", "65536"),
                   BASE + "password='secret'", BASE + "[hardware]\ncpus=[0,1]",
                   BASE.replace("192.0.2.10/32","invalid")]:

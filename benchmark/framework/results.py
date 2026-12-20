@@ -33,6 +33,8 @@ def workload_config(cfg):
 def scenario(cfg, scheduler=None):
     scheduler = scheduler or cfg.get("scheduler", "ufs")
     prefix = "" if scheduler == "ufs" else f"{scheduler}_"
+    if "client_cpus" in cfg:
+        prefix += "local_"
     if cfg.get("same_prio"):
         prefix += "same_prio_"
     signature = hashlib.sha256(json.dumps(workload_config(cfg), sort_keys=True).encode()).hexdigest()[:16]

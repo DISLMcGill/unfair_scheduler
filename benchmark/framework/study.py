@@ -5,7 +5,7 @@ import random
 import secrets
 import subprocess
 
-from . import catalog, results, runner, topology
+from . import catalog, config, results, runner, topology
 
 
 def revision(ref):
@@ -54,10 +54,10 @@ def run(args):
                 or args.seed is not None or args.pairs is not None):
             raise ValueError("Resume uses only the stored plan")
     profile = plan["profile"] if args.resume else args.benchmark
-    job, = catalog.load().select(profile)
+    job, = catalog.load().select(profile, local=config.local_client())
     # Check capacity before resolving Git refs or writing a plan.
     try:
-        topology.select(job.cpus, job.numa)
+        placement = job.placement
     except topology.InsufficientCPUs as exc:
         print(f"{job.name}  SKIPPED — {exc}")
         return
@@ -75,6 +75,10 @@ def run(args):
         plan = dict(id=f"{stamp}_{secrets.token_hex(3)}", seed=seed, profile=job.name,
                     harness=revision("HEAD")[0], calibration=not candidates,
                     pairs=design(base, candidates, pairs, seed), configs={}, abandoned=[])
+        if job.local:
+            plan["placement"] = placement
+    elif plan.get("placement") != (placement if job.local else None):
+        raise ValueError("Client mode or CPU placement changed since the study started")
     if args.dry_run:
         print(json.dumps(plan, indent=2))
         return

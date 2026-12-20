@@ -38,7 +38,7 @@ def port(table, default):
 @dataclass(frozen=True)
 class Environment:
     server: str
-    client: str
+    client: str | None
     server_container: str
     client_container: str
     database: str
@@ -47,6 +47,10 @@ class Environment:
     client_cidr: str | None
     ssh: dict
 
+    @property
+    def local(self):
+        return self.client is None
+
     def endpoint(self):
         # Only deployment identity enters experiment metadata and helper arguments.
         return dict(host=self.server, port=self.port, database=self.database,
@@ -54,6 +58,8 @@ class Environment:
                     server_container=self.server_container, client_container=self.client_container)
 
     def ssh_command(self):
+        if self.local:
+            raise ValueError("The local BenchBase container does not use SSH")
         args = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
                 "-o", "UpdateHostKeys=no", "-o", "ConnectTimeout=10",
                 "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=2"]
@@ -66,26 +72,35 @@ class Environment:
         if not self.client_cidr:
             raise ValueError("Set database.client_cidr to the allowed client IP range before deploying")
         return dict(DB_HOST=self.server, DB_PORT=str(self.port), DB_NAME=self.database,
+                    DB_LISTEN_ADDRESSES="127.0.0.1" if self.local else "*",
                     DB_USER=self.user, DB_CLIENT_CIDR=self.client_cidr,
                     SERVER_CONTAINER=self.server_container, CLIENT_CONTAINER=self.client_container)
+
+
+def local_client():
+    """Allow offline previews before a deployment has been configured."""
+    if not os.environ.get("UFS_ENVIRONMENT") and not DEFAULT.exists():
+        return False
+    return load().local
 
 
 def load(path=None):
     path = Path(path or os.environ.get("UFS_ENVIRONMENT", DEFAULT)).expanduser()
     if not path.is_file():
-        raise ValueError(f"Missing {path}. Copy environment.example.toml and configure both hosts.")
+        raise ValueError(f"Missing {path}. Copy environment.example.toml and configure the deployment.")
     with path.open("rb") as f:
         data = tomllib.load(f)
     section({"environment": data}, "environment", "server client database")
     server = section(data, "server", "hostname container")
-    client = section(data, "client", "hostname container ssh")
+    client = section(data, "client", "mode hostname container ssh")
+    local = field(client, "mode", "ssh|local", "ssh") == "local"
     ssh = section(client, "ssh", "user identity_file port")
     db = section(data, "database", "port name user client_cidr")
     hostname = r"[A-Za-z0-9][A-Za-z0-9.-]*"
     container = r"[A-Za-z0-9][A-Za-z0-9_.-]+"
     identifier = r"[a-z_][a-z0-9_]{0,62}"
-    host = field(server, "hostname", hostname)
-    remote = field(client, "hostname", r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+    host = "127.0.0.1" if local else field(server, "hostname", hostname)
+    remote = None if local else field(client, "hostname", r"[A-Za-z0-9][A-Za-z0-9_.-]*")
     if "identity_file" in ssh:
         ssh["identity_file"] = os.path.expanduser(field(ssh, "identity_file", r"[^\0\n\r]+"))
     if "port" in ssh:
@@ -97,8 +112,12 @@ def load(path=None):
     if user == "postgres" or user.startswith("pg_") or database in ("postgres", "template0", "template1"):
         raise ValueError("Use a dedicated benchmark role and database")
     cidr = None
-    if "client_cidr" in db:
+    if local:
+        cidr = "127.0.0.1/32"
+    elif "client_cidr" in db:
         cidr = str(ipaddress.ip_network(field(db, "client_cidr", r"[0-9a-fA-F:./]+")))
-    return Environment(host, remote, field(server, "container", container, "ufs-postgres"),
-                       field(client, "container", container, "ufs-benchbase"),
-                       database, user, port(db, 5432), cidr, ssh)
+    postgres = field(server, "container", container, "ufs-postgres")
+    benchbase = field(client, "container", container, "ufs-benchbase")
+    if local and postgres == benchbase:
+        raise ValueError("Local PostgreSQL and BenchBase need distinct container names")
+    return Environment(host, remote, postgres, benchbase, database, user, port(db, 5432), cidr, ssh)

@@ -62,7 +62,24 @@ def discover():
 
 def select(count, numa=False):
     """Place one profile without silently shrinking it or changing its locality."""
+    return placement(count, numa)["cpus"]
+
+
+def placement(count, numa=False, *, local=False):
+    """Use one topology snapshot so no SMT sibling can appear on the other side."""
     nodes = sorted(discover().items())
+    cpus = _select(nodes, count, numa)
+    if not local:
+        return {"cpus": cpus}
+    available = {cpu for _, cores in nodes for cpu in cores}
+    client = sorted(available.difference(cpus))
+    if not client:
+        raise InsufficientCPUs(
+            f"local BenchBase needs a spare physical core in addition to the {count} database cores")
+    return {"cpus": cpus, "client_cpus": client}
+
+
+def _select(nodes, count, numa):
     if not numa:
         for _, cpus in nodes:
             if len(cpus) >= count:

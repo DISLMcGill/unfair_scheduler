@@ -55,6 +55,7 @@ class WorkloadTests(unittest.TestCase):
                 self.assertEqual(runner.kernel_dir(), "linux-6.17.6")
 
     @patch.object(topology, "discover", new=lambda: {0: list(range(8))})
+    @patch.object(config, "local_client", new=lambda: False)
     def test_cli_runs_one_scheduler_and_defaults_to_ufs(self):
         for extra, expected in (([], "ufs"), (["--scheduler", "RR"], "rr"),
                                 (["--scheduler", "eevdf"], "eevdf")):

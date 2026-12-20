@@ -1,4 +1,4 @@
-"""Generate local Compose settings. Run once on each host before deployment."""
+"""Generate local Compose settings. Run once per host before deployment."""
 import getpass
 from pathlib import Path
 import sys
@@ -17,7 +17,7 @@ def configure(site, directory):
     secrets.chmod(0o700)
     path = secrets / "db_password"
     if not path.exists():
-        password = getpass.getpass("Benchmark database password (same on both hosts): ")
+        password = getpass.getpass("Benchmark database password: ")
         if not password or any(c in password for c in "\n\r\x00"):
             raise ValueError("Provide a nonempty single-line password")
         with path.open("x") as secret:

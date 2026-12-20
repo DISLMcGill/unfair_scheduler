@@ -62,6 +62,18 @@ class TopologyTests(unittest.TestCase):
             with self.assertRaisesRegex(topology.InsufficientCPUs, "3\\+3"):
                 topology.select(6, numa=True)
 
+    def test_local_client_only_uses_spare_physical_cores(self):
+        self.cpus("0-15", *((cpu, cpu + 8) for cpu in range(8)))
+        self.write("node/node0/cpulist", "0-3,8-11")
+        self.write("node/node1/cpulist", "4-7,12-15")
+        self.assertEqual(topology.placement(4, local=True),
+                         dict(cpus=[0, 1, 2, 3], client_cpus=[4, 5, 6, 7]))
+        self.assertEqual(topology.placement(4, numa=True, local=True),
+                         dict(cpus=[0, 1, 4, 5], client_cpus=[2, 3, 6, 7]))
+        self.assertEqual(topology.placement(8, numa=True), dict(cpus=list(range(8))))
+        with self.assertRaisesRegex(topology.InsufficientCPUs, "spare physical core"):
+            topology.placement(8, numa=True, local=True)
+
     def test_malformed_topology_is_an_error(self):
         self.cpus("0-1", (0,), (1,))
         self.write("node/node0/cpulist", "0")

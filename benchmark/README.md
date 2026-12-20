@@ -13,9 +13,10 @@ procedure. These workers appear as `burns` in the configuration.
 
 ## Getting started
 
-Follow the [installation guide](INSTALL.md) once on the two hosts.
-After setup, start at the repository root on the database server. You can
-preview workloads even before installing the containers.
+Follow the [installation guide](INSTALL.md) to run both containers on
+one machine or put BenchBase on a separate host. From the repository root
+on the database server, you can preview workloads before installing the
+containers.
 
 ```bash
 cd benchmark
@@ -27,27 +28,26 @@ Run the rest of the commands from this directory. Jump to
 [run a benchmark](#run-a-benchmark), [compare runs](#compare-runs),
 [baselines](#baselines) or [paired studies](#paired-studies).
 
-## How the two hosts work together
+## How the runner connects
 
-The server runs [`bench.py`](bench.py), which coordinates the scheduler,
-PostgreSQL and the remote BenchBase client.
+The database server runs [`bench.py`](bench.py) and the PostgreSQL
+container. Set `client.mode` in `environment.toml` to choose where to run
+the BenchBase container.
+
+| Mode | Where BenchBase runs | How the runner starts a trial |
+| --- | --- | --- |
+| `local` | On the database server | Directly with `docker exec`. No SSH required. |
+| `ssh` (default) | On a second machine | Over SSH to Docker on the client host. |
 
 ```text
-Database server                                  Load generator
-┌───────────────────────────────┐                ┌──────────────────────┐
-│ bench.py                      │─── SSH ───────▶│ Docker               │
-│   ├── host scheduler          │                │   └── ufs-benchbase  │
-│   └── Docker                  │                │         BenchBase    │
-│         └── ufs-postgres      │                │            │         │
-│               PostgreSQL ◀────┼──── JDBC ──────┼────────────┘         │
-└───────────────────────────────┘                └──────────────────────┘
+bench.py ──── local Docker or SSH ────▶ BenchBase
+    │                                       │
+    └── local Docker ──▶ PostgreSQL ◀── JDBC ┘
 ```
 
-SSH carries the runner's commands and results. BenchBase sends transactions
-directly to PostgreSQL over a separate connection. The load generator runs
-the Java client, while **both sets of PostgreSQL processes compete on the
-database server**. An eight-core profile limits those processes to eight
-physical cores on that server.
+BenchBase sends transactions to PostgreSQL over JDBC, using loopback in
+local mode. In both modes, the TPC-C backends and Q17 workers compete for
+the same physical cores on the database server.
 
 ## What happens during a trial
 
@@ -85,10 +85,16 @@ specifies the core, client and worker counts, priority mode and timing. A
 | `tpcc_24_same_prio` | 24 | 24 | 24 | CPU sharing when both workloads have equal priority |
 
 The runner [discovers CPU topology](framework/topology.py) and picks one available
-hardware thread per physical core. It keeps all cores on one NUMA node
-unless the profile requests a split. For example, `tpcc_24_numa` needs
-12 cores on each of two nodes. If a profile won't fit, the runner prints
-`SKIPPED` with the reason and continues to the next profile.
+hardware thread per physical core. It keeps the database workload on one
+NUMA node unless the profile requests a split. For example, `tpcc_24_numa`
+needs 12 cores on each of two nodes.
+
+In local mode, BenchBase uses the remaining physical cores, one hardware
+thread per core. The runner excludes all SMT siblings of the database
+CPUs from the JVM's affinity mask. On a 32-core server with 24 cores on
+one node, `tpcc_24` leaves eight for BenchBase. If the profile won't fit
+or no core remains for the local client, the runner prints `SKIPPED` with
+the reason and continues to the next profile.
 
 For mixed priorities, UFS and EEVDF put TPC-C in the `hw` cgroup with
 weight 10000 and Q17 in `lw` with weight 1. RR gives the TPC-C backends
@@ -119,7 +125,12 @@ and measures for 60 seconds. Add `--repeat 1` for a quick check or
 Open `results/experiments/<ID>/` on the server using the ID printed after
 each run. Look in `summary.csv` for individual trials and `metadata.json`
 for the Git revision, settings and aggregate results. The full raw
-transaction CSV stays on the client.
+transaction CSV stays in the BenchBase results volume.
+
+Compare runs from the same mode. Local runs use loopback and share the
+host's memory and scheduler. UFS also schedules the local JVM, and
+host-wide counters from the two containers describe the same machine.
+The runner keeps local and SSH baselines separate.
 
 Read TPC-C requests per second alongside p95 and p99 latency. Check Q17
 completions per second (`udf_runs_s`) to see what the foreground performance

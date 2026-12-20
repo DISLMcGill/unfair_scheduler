@@ -1,22 +1,19 @@
-# Set up the benchmark on two hosts
+# Set up the benchmark on one or two hosts
 
-You'll run PostgreSQL and the scheduler on one Linux machine (the **server**)
-and BenchBase on another (the **client**). The server tells the client when
-to start a trial over SSH. BenchBase connects back to PostgreSQL to run the
-transactions. The [framework overview](README.md) shows how the
-pieces fit together.
-
-Use the same Git revision on both machines. You only need to set up the
-containers and load the data once. After that, you can run every experiment
-from the server.
+The **server** runs PostgreSQL and the scheduler. The **client** runs
+BenchBase. You can run both containers on the same Linux machine without
+SSH, or use a separate client machine. Either way, you run all experiments
+from the server after setup. See the [framework overview](README.md) for
+how the workloads share CPUs.
 
 ## Before you start
 
 | Where | What you'll need |
 | --- | --- |
-| Both hosts | Docker Engine, Docker Compose v2 with Buildx, and an account that can run Docker commands. The setup script uses Python 3.11 or newer. |
-| Server | Python 3.11 or newer for the runner, cgroup v2 with the CPU and cpuset controllers, and a kernel that exposes `/sys/kernel/sched_ext`. |
-| Client | An SSH account the server can reach without a password prompt. BenchBase, Java and the Python runtime for trials come with the client image. |
+| Each machine | Docker Engine, Docker Compose v2 with Buildx, an account that can run Docker commands and Python 3.11 or newer. |
+| Server | cgroup v2 with the CPU and cpuset controllers, and a kernel that exposes `/sys/kernel/sched_ext`. |
+| Local mode | At least one spare physical core for BenchBase, in addition to the cores required by the workload. |
+| Two hosts | The same Git revision on both machines and an SSH account on the client that the server can reach without a password prompt. |
 
 For UFS, install `pkg-config` and the development packages for libbpf and
 libnuma on the server. From the repository root, follow the scheduler
@@ -30,27 +27,46 @@ namespaces. It needs write access to the benchmark cgroups and the
 `SYS_NICE` capability to set real-time priorities. The client shares only
 the host network.
 
-Verify the client's SSH host key on the server. Allow the client through
-the server's firewall on the PostgreSQL port (5432 by default). Restrict
-access to the client and use a trusted network, since the supplied BenchBase
-configuration connects without TLS.
-
 Allow time for the first image builds and data load. The server needs room
 for the Q17 dataset, 32 TPC-C warehouses and PostgreSQL's write-ahead log.
 Leave space for the database and results to grow as you run experiments.
 
-## 1. Configure both hosts
+## 1. Choose where to run BenchBase
 
-On both hosts, start at the repository root and make a local copy of the
-example configuration. Run the rest of this guide from `benchmark/`.
+On each machine, start at the repository root and enter the benchmark
+directory. Run the rest of the commands from here. Check that the database
+port (5432 by default) and container names (`ufs-postgres` and
+`ufs-benchbase`) are available.
 
 ```bash
 cd benchmark
-cp environment.example.toml environment.toml
 ```
 
-Edit `environment.toml` on both hosts. Most installations only need three
-values.
+### One machine
+
+Create `environment.toml` with just these two lines.
+
+```toml
+[client]
+mode = "local"
+```
+
+The runner uses Docker directly. BenchBase connects to `127.0.0.1`, and
+the setup script sets the allowed client address to `127.0.0.1/32`. Skip
+to [Generate the Compose settings](#generate-the-compose-settings).
+
+### Two hosts
+
+SSH is the default when you omit `client.mode`. Verify the client's SSH
+host key on the server. Restrict PostgreSQL access to the client and use
+a trusted network, since the supplied BenchBase configuration connects
+without TLS.
+
+On each host, copy the example and edit `environment.toml`.
+
+```bash
+cp environment.example.toml environment.toml
+```
 
 | Setting | What to enter |
 | --- | --- |
@@ -59,11 +75,13 @@ values.
 | `database.client_cidr` | The client's source address as PostgreSQL sees it. Use a range such as `192.0.2.10/32` to allow a single IPv4 address. |
 
 Keep the database settings and container names the same on both machines.
-Check that the port and container names are available. If you already use
-an SSH agent or an alias in `~/.ssh/config`, you can leave `[client.ssh]`
-empty. Only the server uses those settings. Keep your SSH key on the server.
+If you already use an SSH agent or an alias in `~/.ssh/config`, you can
+leave `[client.ssh]` empty. Keep your SSH key on the server.
 
-Run this on each host and enter the **same database password** both times.
+### Generate the Compose settings
+
+Run this once in local mode. With two hosts, run it on each machine and
+enter the **same database password** both times.
 
 ```bash
 python3 environment/configure.py
@@ -91,9 +109,10 @@ and checks the two TPC-H tables that Q17 uses, with 200,000 rows in `part`
 and 6,001,215 in `lineitem`. Compose waits for that work to finish.
 Subsequent starts reuse the `pgdata` volume.
 
-## 3. Start BenchBase and load TPC-C on the client
+## 3. Start BenchBase and load TPC-C
 
-Once the server's Compose command finishes, run both commands on the client.
+Once PostgreSQL is healthy, stay on the server in local mode or switch to
+the client machine in SSH mode.
 
 ```bash
 docker compose -f environment/docker-compose.yml up -d --build --wait benchbase
@@ -122,9 +141,12 @@ python3 bench.py check tpcc_8 --scheduler eevdf
 python3 bench.py check tpcc_8 --scheduler ufs
 ```
 
-If `tpcc_8` shows up as `SKIPPED`, check the reason in the output.
-For a smaller machine, pass the same `--cpus` value to `check` and `run`.
-To try a single trial with the native Linux scheduler, run the following.
+In local mode, `tpcc_8` needs eight cores on one NUMA node and at least
+one more physical core for BenchBase. If the profile shows up as
+`SKIPPED`, check the reason and try a smaller `--cpus` value for both
+`check` and `run`.
+
+Try a single trial with the native Linux scheduler.
 
 ```bash
 python3 bench.py run tpcc_8 --scheduler eevdf --repeat 1
@@ -140,10 +162,11 @@ comparisons and saved baselines.
 - **PostgreSQL isn't ready.** On the server, run
   `docker compose -f environment/docker-compose.yml logs postgres`.
   Check the available disk space if initialization stopped.
-- **BenchBase can't connect.** Check the server address, port, client source
-  address and password on both machines. On an idle client, run
+- **BenchBase can't connect.** Check the database port and password. With
+  two hosts, also check the server address and client source network.
+  On the machine running BenchBase, run
   `docker compose -f environment/docker-compose.yml exec -T benchbase python3 /opt/ufs/client.py check`
-  to verify the existing dataset without changing the tables.
+  while the client is idle to verify the dataset without changing it.
 - **The load was interrupted.** Check the logs and disk space before
   retrying. A partial dataset needs recovery or a fresh, empty volume.
   Preserve any data you need before replacing a volume.

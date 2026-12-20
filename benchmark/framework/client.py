@@ -22,6 +22,18 @@ def emit(event, **details):
     print(json.dumps(dict(event=event, **details)), flush=True)
 
 
+def pin_client(cfg):
+    """The JVM and monitoring threads inherit the helper's affinity at creation."""
+    if "client_cpus" not in cfg:
+        return
+    cpus = set(cfg["client_cpus"])
+    if not cpus or not cpus.isdisjoint(cfg["cpus"]):
+        raise RuntimeError("BenchBase needs CPUs separate from the database workload")
+    os.sched_setaffinity(0, cpus)
+    if os.sched_getaffinity(0) != cpus:
+        raise RuntimeError("BenchBase container cannot use all selected client CPUs")
+
+
 def configure(cfg, token):
     root = ET.parse(CONFIG).getroot()
     url = root.findtext("url")
@@ -69,7 +81,7 @@ def execute(cfg, token, root):
         proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True, errors="replace")
         if instrument:
-            monitor = Monitor([], java=[proc.pid])
+            monitor = Monitor(cfg.get("client_cpus", []), java=[proc.pid])
             monitor.start()
         password = root.findtext("password")
 
@@ -131,6 +143,7 @@ if __name__ == "__main__":
         raise ValueError("Invalid run ID")
     if not shutil.which("java") or not os.access("results", os.W_OK):
         raise RuntimeError("Client needs Java and writable results/")
+    pin_client(config)
     tree, details = configure(config, run_id)
     if len(sys.argv) == 2:
         # A matching XML alone does not establish that the database is

@@ -8,7 +8,7 @@ import signal
 import subprocess
 import sys
 
-from framework import analysis, catalog, diagnostics, results, runner, study, topology
+from framework import analysis, catalog, config, diagnostics, results, runner, study, topology
 from framework.server import cpu_mask
 
 SCHEDULERS = ("ufs", "eevdf", "rr")
@@ -64,7 +64,8 @@ def arguments():
 def show_plan(plan):
     width = max(10, *(len(job.name) for job in plan))
     supported = []
-    print(f"{'Profile':<{width}}  CPUs  Clients  Burns  Warmup(s)  Measured(s)  Trials  {'CPU IDs':13}  Priority")
+    extra = "  BenchBase CPU IDs" if plan[0].local else ""
+    print(f"{'Profile':<{width}}  CPUs  Clients  Burns  Warmup(s)  Measured(s)  Trials  {'CPU IDs':13}  Priority{extra}")
     for job in plan:
         priority = "same" if job.same_prio else "mixed" if job.burns else "standalone"
         try:
@@ -73,21 +74,23 @@ def show_plan(plan):
             print(f"{job.name:<{width}}  SKIPPED — {exc}")
             continue
         supported.append(job)
+        client = "  " + cpu_mask(job.placement["client_cpus"]) if job.local else ""
         print(f"{job.name:<{width}}  {job.cpus:4}  {job.clients:7}  {job.burns:5}"
-              f"  {job.warmup:9}  {job.seconds:11}  {job.repeat:6}  {mask:13}  {priority}")
+              f"  {job.warmup:9}  {job.seconds:11}  {job.repeat:6}  {mask:13}  {priority}{client}")
     return supported
 
 
 def select(args):
     definitions = catalog.load()
+    local = config.local_client()
     if args.action == "list":
         print(f"Default profile: {definitions.default}")
-        show_plan([definitions.select(name)[0] for name in definitions.benchmarks])
+        show_plan([definitions.select(name, local=local)[0] for name in definitions.benchmarks])
         for name, members in definitions.suites.items():
             print(f"Suite {name}: {', '.join(members)}")
         return []
     overrides = {key: getattr(args, key, None) for key in catalog.OPTIONS}
-    plan = definitions.select(args.benchmark, args.suite, **overrides)
+    plan = definitions.select(args.benchmark, args.suite, local=local, **overrides)
     if args.action == "run" and args.label and not re.fullmatch(r"[a-zA-Z0-9_-]{1,60}", args.label):
         raise ValueError("Use a simple label of at most 60 characters")
     print(f"Scheduler: {args.scheduler.upper()}")

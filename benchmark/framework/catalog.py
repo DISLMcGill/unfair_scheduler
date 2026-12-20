@@ -1,5 +1,6 @@
 """Resolve a named workload or ordered suite locally, before contacting either server."""
 from dataclasses import dataclass
+from functools import cached_property
 import re
 import tomllib
 
@@ -49,14 +50,19 @@ class Benchmark:
     repeat: int
     same_prio: bool = False
     numa: bool = False
+    local: bool = False
+
+    @cached_property
+    def placement(self):
+        return topology.placement(self.cpus, self.numa, local=self.local)
 
     @property
     def cpu_ids(self):
-        return topology.select(self.cpus, self.numa)
+        return self.placement["cpus"]
 
     def config(self, scheduler):
         # Keep names, repeat counts and Git details out of baseline matching.
-        cfg = dict(scheduler=scheduler, cpus=self.cpu_ids,
+        cfg = dict(scheduler=scheduler, **self.placement,
                    clients=self.clients, burns=self.burns, warmup=self.warmup,
                    seconds=self.seconds, limit=self.warmup + self.seconds + 90)
         # Omit the default to preserve the original mixed-priority scenario keys.
@@ -71,7 +77,7 @@ class Catalog:
     benchmarks: dict[str, dict[str, int]]
     suites: dict[str, list[str]]
 
-    def select(self, benchmark=None, suite=None, **overrides):
+    def select(self, benchmark=None, suite=None, *, local=False, **overrides):
         if benchmark and suite:
             raise ValueError("Select either a benchmark or a suite")
         if suite is not None:
@@ -90,7 +96,7 @@ class Catalog:
             validate_options(name, values)
             values.setdefault("clients", values["cpus"])
             values.setdefault("burns", values["cpus"])
-            plan.append(Benchmark(name, **values))
+            plan.append(Benchmark(name, local=local, **values))
         return plan
 
 

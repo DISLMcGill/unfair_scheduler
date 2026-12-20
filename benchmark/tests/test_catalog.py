@@ -17,9 +17,9 @@ class CatalogTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        env = self.root / "environment.toml"
-        env.write_text('[server]\nhostname = "db.test"\n[client]\nhostname = "client.test"\n')
-        self.enterContext(patch.dict("os.environ", UFS_ENVIRONMENT=str(env)))
+        self.env = self.root / "environment.toml"
+        self.env.write_text('[server]\nhostname = "db.test"\n[client]\nhostname = "client.test"\n')
+        self.enterContext(patch.dict("os.environ", UFS_ENVIRONMENT=str(self.env)))
         # Exercise flock on a test-only file, even while a live study holds the host lock.
         self.enterContext(patch.object(bench, "open", create=True,
                                        side_effect=lambda *_: (self.root / "runner.lock").open("a")))
@@ -111,6 +111,52 @@ class CatalogTests(unittest.TestCase):
             self.assertEqual(check.call_count, 4)
             self.assertIn("SKIPPED", self.cli("check", "tpcc_24"))
             self.assertEqual(check.call_count, 4)
+
+    def test_local_client_placement_reaches_preview_run_and_baseline(self):
+        self.env.write_text('[client]\nmode = "local"\n')
+        profile = "tpcc_24_numa"
+        remote, = catalog.load().select(profile)
+        expected = remote.config("rr") | {"client_cpus": list(range(24, 48))}
+        self.assertNotEqual(results.scenario(expected), results.scenario(remote.config("rr")))
+        for preview in (self.cli("list"), self.cli("run", profile, "--dry-run")):
+            self.assertIn("BenchBase CPU IDs", preview)
+            self.assertIn("24-47", preview)
+        with patch.object(runner, "check", return_value={}) as check, \
+                patch.object(results, "experiment") as run:
+            self.cli("run", profile, "--scheduler", "rr")
+            check.assert_called_once_with(expected)
+            self.assertEqual(run.call_args.args[0], expected)
+
+    def test_local_client_skips_profiles_without_spare_cores(self):
+        self.env.write_text('[client]\nmode = "local"\n')
+        self.nodes.clear()
+        self.nodes[0] = list(range(8))
+        with patch.object(runner, "check") as check, patch.object(results, "experiment") as run:
+            for args in (["check", "tpcc_8"], ["run", "tpcc_8"], ["study", "tpcc_8", "--calibrate"]):
+                with self.subTest(args=args):
+                    output = self.cli(*args)
+                    self.assertIn("SKIPPED", output)
+                    self.assertIn("spare physical core", output)
+            check.assert_not_called()
+            run.assert_not_called()
+        self.assertFalse(results.ROOT.exists())
+
+    def test_local_study_resume_requires_unchanged_placement(self):
+        ssh = self.env.read_text()
+        self.env.write_text('[client]\nmode = "local"\n')
+        plan = json.loads(self.cli("study", "tpcc_24", "--calibrate", "--dry-run"))
+        self.assertEqual(plan["placement"], dict(cpus=self.nodes[0], client_cpus=self.nodes[1]))
+        folder = results.ROOT / "studies" / plan["id"]
+        folder.mkdir(parents=True)
+        results.save(folder / "plan.json", plan)
+        args = ("study", "--resume", plan["id"], "--dry-run")
+        self.assertEqual(json.loads(self.cli(*args)), plan)
+        self.nodes[1].pop()
+        with self.assertRaisesRegex(ValueError, "placement changed"):
+            self.cli(*args)
+        self.env.write_text(ssh)
+        with self.assertRaisesRegex(ValueError, "Client mode"):
+            self.cli(*args)
 
     def test_no_work_or_results_if_entire_study_is_unsupported(self):
         self.nodes.clear()

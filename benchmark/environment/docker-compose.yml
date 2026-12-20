@@ -1,10 +1,10 @@
 name: ufs-benchmark
 
-# Install exactly one role on each host. The client reaches the server via
-# the configured network address, never through Compose service discovery.
+# Local mode uses both services on one host. SSH mode uses one per host.
 services:
   postgres:
     build: ./server
+    command: ["postgres", "-c", "listen_addresses=${DB_LISTEN_ADDRESSES:-*}"]
     container_name: ${SERVER_CONTAINER:-ufs-postgres}
     network_mode: host
     pid: host

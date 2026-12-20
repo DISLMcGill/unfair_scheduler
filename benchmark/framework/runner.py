@@ -47,7 +47,9 @@ def helper(side, cfg, token=None):
         cmd.append(token)
     probes = (FRAMEWORK_DIR / "probes.py").read_text() if cfg.get("instrument") else ""
     code = json.dumps(probes + "\n" + (FRAMEWORK_DIR / f"{side}.py").read_text()) + "\n"
-    return (cmd if server else site.ssh_command() + [shlex.join(cmd)]), code
+    if not server and not site.local:
+        cmd = site.ssh_command() + [shlex.join(cmd)]
+    return cmd, code
 
 
 def check_idle():
@@ -60,8 +62,10 @@ def check(cfg):
     site = config.load()
     cfg = dict(cfg, endpoint=site.endpoint())
     check_idle()
-    for executable in ("docker", "ssh"):
-        require(shutil.which(executable), f"Missing {executable}")
+    require(site.local == ("client_cpus" in cfg), "Client mode changed after CPU selection")
+    require(shutil.which("docker"), "Missing docker")
+    if not site.local:
+        require(shutil.which("ssh"), "Missing ssh")
     if cfg["scheduler"] == "ufs":
         for executable in ("make", "clang", "bpftool", "sudo", "pkg-config"):
             require(shutil.which(executable), f"Missing {executable}")
@@ -87,7 +91,7 @@ def check(cfg):
         instances.append(reply.get("instance"))
         print(f"{side}: ready", flush=True)
     require(instances[0] and instances[0] == instances[1],
-            "The local and remote connections reached different PostgreSQL instances")
+            "The server and client reached different PostgreSQL instances")
     return info
 
 
