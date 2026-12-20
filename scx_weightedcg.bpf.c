@@ -2490,11 +2490,7 @@ s32 BPF_STRUCT_OPS(select_cpu, struct task_struct *p, s32 prev_cpu, u64 wake_fla
     cgrp = scx_bpf_task_cgroup(p);
     cgc = find_cgrp_ctx(cgrp);
 
-#if LOCK_HINTING
     u8 rt_class = taskc->rt_class;
-#else
-    u8 rt_class = task_base_rt_class(p, cgc && cgc->rt_class);
-#endif
 
     // IF this is the RT class
     if (rt_class)
@@ -2847,11 +2843,7 @@ void BPF_STRUCT_OPS(enqueue, struct task_struct *p, u64 enq_flags)
         leave_fallback(taskc, cgc);
 #endif
 
-#if LOCK_HINTING
     u8 rt_class = taskc->rt_class;
-#else
-    u8 rt_class = task_base_rt_class(p, cgc->rt_class);
-#endif
 
     if (rt_class)
     {
@@ -3158,11 +3150,7 @@ void BPF_STRUCT_OPS(running, struct task_struct *p)
 
     u64 cgid = cgrp->kn->id;
     struct task_ctx *taskc = bpf_task_storage_get(&task_ctx, p, 0, 0);
-#if LOCK_HINTING
     u8 rt_class = taskc ? taskc->rt_class : 0;
-#else
-    u8 rt_class = task_base_rt_class(p, cgc && cgc->rt_class);
-#endif
 
     if (taskc) {
         taskc->last_cpu = cpu;
@@ -3264,11 +3252,7 @@ void BPF_STRUCT_OPS(stopping, struct task_struct *p, bool runnable)
 
     u64 cgid = cgrp ? cgrp->kn->id : 0;
 
-#if LOCK_HINTING
     rt_class = taskc->rt_class;
-#else
-    rt_class = task_base_rt_class(p, cgc && cgc->rt_class);
-#endif
 
     /* starvation guard: a touch is not charged, the kick zeroed the slice */
     bool touched = taskc->starve_touch;
