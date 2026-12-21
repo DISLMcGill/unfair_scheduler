@@ -1872,7 +1872,8 @@ static __always_inline u32 rt_cpu_elsewhere(struct task_struct *p, u32 cpu)
         cpu_cls(alt, p->pid) != CPU_RT && !cpu_released(alt))
         return alt;
 
-    alt = scx_bpf_pick_idle_cpu(p->cpus_ptr, 0);
+    alt = __COMPAT_scx_bpf_pick_idle_cpu_node(p->cpus_ptr,
+            __COMPAT_scx_bpf_cpu_node(cpu), 0);
     if (alt >= 0 && (u32)alt < nr_cpus)
         return alt;
 
@@ -2253,7 +2254,8 @@ static __always_inline bool reuse_worker_cpu(struct task_struct *p, u32 last,
         !bpf_cpumask_test_cpu(last, p->cpus_ptr))
         return false;
 
-    const struct cpumask *idle = scx_bpf_get_idle_smtmask();
+    const struct cpumask *idle = __COMPAT_scx_bpf_get_idle_smtmask_node(
+        __COMPAT_scx_bpf_cpu_node((s32)last));
     bool free = bpf_cpumask_test_cpu(last, idle);
     scx_bpf_put_idle_cpumask(idle);
     if (!free || !scx_bpf_test_and_clear_cpu_idle(last))
@@ -2305,6 +2307,11 @@ static __always_inline void kthread_enqueue(struct task_struct *p,
 #endif
     if ((enq_flags & SCX_ENQ_WAKEUP) || cpu_cls((u32)cpu, p->pid) == CPU_BK)
         enq_flags |= SCX_ENQ_HEAD | SCX_ENQ_PREEMPT;
+
+    /* The CPU has already picked idle. Inserting the last runnable
+     * thread locally will not by itself trigger another scheduling pass. */
+    if (enq_flags & SCX_ENQ_LAST)
+        scx_bpf_kick_cpu(cpu, SCX_KICK_IDLE);
 
     scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, task_slice_ns, enq_flags);
 }
@@ -2679,6 +2686,10 @@ static __always_inline u64 admission_dsq(struct task_ctx *taskc, struct cgrp_ctx
 
 static bool dispatch_partition(u32 cpu, struct cpu_ctx *cpuc)
 {
+    /* Admission counts a group before its first fallback insertion. */
+    if (!fallback_groups)
+        return false;
+
     /* Advance only on service. Rotate every partition-first turn once
      * the foreground goes away, or while draining a mixed workload. */
     u32 round = cpuc->fallback_round;
@@ -3012,7 +3023,8 @@ void BPF_STRUCT_OPS(enqueue, struct task_struct *p, u64 enq_flags)
 
 out_release:
     if (kick_idle) {
-        s32 idle = scx_bpf_pick_idle_cpu(p->cpus_ptr, 0);
+        s32 idle = __COMPAT_scx_bpf_pick_idle_cpu_node(p->cpus_ptr,
+                __COMPAT_scx_bpf_cpu_node(bpf_get_smp_processor_id()), 0);
 
         if (idle >= 0)
             scx_bpf_kick_cpu(idle, SCX_KICK_IDLE);
