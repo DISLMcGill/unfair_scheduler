@@ -386,6 +386,9 @@ restart:
 		printf("STARVE   guard:%6llu  touch:%6llu\n",
 		       acc_stats[STAT_STARVE_GUARD],
 		       acc_stats[STAT_STARVE_TOUCH]);
+		printf("SELFMOVE  hold:%6llu release:%6llu\n",
+		       acc_stats[STAT_SELF_DEMOTE_HOLD],
+		       acc_stats[STAT_SELF_DEMOTE_RELEASE]);
 
 #if LOCK_HINTING
 		printf("LOCK HINT drain:%6llu fail:%6llu msg:%6llu conflict:%6llu boost:%6llu dispatch:%6llu\n",

@@ -52,6 +52,8 @@ enum stat_idx {
 	STAT_PARTITION,
 	STAT_STARVE_GUARD,		/* starved BK tasks moved by the guard timer */
 	STAT_STARVE_TOUCH,		/* starved BK tasks switched in and preempted at once */
+	STAT_SELF_DEMOTE_HOLD,		/* RT tasks that moved themselves to BK, kept RT */
+	STAT_SELF_DEMOTE_RELEASE,	/* ... and demoted after their cgroup write */
 
 #if LOCK_HINTING
 	STAT_LOCK_HINT_DRAIN,

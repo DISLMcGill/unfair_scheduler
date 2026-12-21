@@ -184,6 +184,10 @@ struct task_ctx {
     u8      cgrp_rt_class;  // base class from cgroup membership
     u8      rt_class;       // effective class, including PI promotion
 
+    /* self-demotion: RT until the task's own cgroup write has returned */
+    u8      cgmove_hold;    // CGMOVE_HELD or CGMOVE_RELEASED, 0 = none
+    u64     cgmove_hold_at; // when the hold was taken
+
     /* starvation guard */
     u8      starve_touch;   // moved by the guard: preempt as soon as it runs
     u8      bk_local;       // queued in a local DSQ by select_cpu()
@@ -2189,7 +2193,7 @@ static __always_inline s32 try_wake_assigned_rt(struct task_struct *p,
     u32 pid = p->pid;
     u32 cpu;
 
-    if (taskc->rt_cpu >= nr_cpus)
+    if (!taskc->rt_class || taskc->rt_cpu >= nr_cpus)
         return -1;
 
     /* A rebalance may have changed the assignment while we slept. */
@@ -3230,6 +3234,77 @@ void BPF_STRUCT_OPS(running, struct task_struct *p)
     bpf_cgroup_release(cgrp);
 }
 
+/*
+ * Self-demotion
+ *
+ * A task that moves itself to a BK cgroup does so inside its cgroup.procs
+ * write, holding cgroup_mutex and cgroup_threadgroup_rwsem. As BK it would
+ * starve under RT saturation with these held and block every fork(), exit()
+ * and cgroup write (the PostgreSQL extension does this: SET task_tier, §5.3).
+ *
+ * So it keeps its class (cgmove_hold) until the fexit below sees the write
+ * return. The new class then applies in stopping() only when the task blocks
+ * (a preempted one may hold the rwsem), never while it exits, and in any
+ * stopping() after CGMOVE_HOLD_MAX_NS (bounds CPU-bound tasks and a lost fexit).
+ */
+#define CGMOVE_HELD		1
+#define CGMOVE_RELEASED		2
+#define CGMOVE_HOLD_MAX_NS	(1000ULL * 1000 * 1000)
+#define PF_EXITING		0x00000004
+#define SIGNAL_GROUP_EXIT	0x00000004
+
+/* RT waiters boosting the task (lock hints) */
+static __always_inline u32 pi_waiters(struct task_ctx *taskc)
+{
+#if LOCK_HINTING
+    return taskc->pi_waiter_cnt;
+#else
+    return 0;
+#endif
+}
+
+static __always_inline bool cgmove_self_demotion(struct task_struct *p,
+                                                 struct task_ctx *taskc)
+{
+    return taskc->rt_class && !taskc->cgrp_rt_class && !pi_waiters(taskc) &&
+           (void *)bpf_get_current_task_btf() == (void *)p;
+}
+
+/* cgroup.procs, cgroup.threads and the v1 tasks file are kernfs files */
+SEC("fexit/kernfs_fop_write_iter")
+int BPF_PROG(ufs_kernfs_write_exit, struct kiocb *iocb, struct iov_iter *iter,
+             ssize_t ret)
+{
+    struct task_ctx *taskc;
+
+    taskc = bpf_task_storage_get(&task_ctx, bpf_get_current_task_btf(), 0, 0);
+    if (taskc && taskc->cgmove_hold == CGMOVE_HELD)
+        taskc->cgmove_hold = CGMOVE_RELEASED;
+    return 0;
+}
+
+static __always_inline void cgmove_apply(struct task_struct *p,
+                                         struct task_ctx *taskc, bool runnable)
+{
+    if (!taskc || !taskc->cgmove_hold)
+        return;
+    /* SIGNAL_GROUP_EXIT is set before exit_signals(), PF_EXITING in it */
+    if ((p->flags & PF_EXITING) || (p->signal->flags & SIGNAL_GROUP_EXIT))
+        return;
+    /*
+     * Keep the class while the cgroup write has not returned (HELD) or the task did not block
+     * (runnable: it was preempted), unless the hold is older than CGMOVE_HOLD_MAX_NS.
+     */
+    if ((taskc->cgmove_hold == CGMOVE_HELD || runnable) &&
+        bpf_ktime_get_ns() - taskc->cgmove_hold_at < CGMOVE_HOLD_MAX_NS)
+        return;
+
+    taskc->cgmove_hold = 0;
+    if (!pi_waiters(taskc))
+        taskc->rt_class = taskc->cgrp_rt_class;
+    stat_inc(STAT_SELF_DEMOTE_RELEASE);
+}
+
 void BPF_STRUCT_OPS(stopping, struct task_struct *p, bool runnable)
 {
     struct task_ctx *taskc;
@@ -3335,6 +3410,10 @@ log_and_out:
         pi_boost_dec(taskc, p->pid);
 #endif
     }
+
+    /* a self-demotion takes effect once its cgroup write has returned
+     * and the task stops voluntarily */
+    cgmove_apply(p, taskc, runnable);
     
 #if DEBUG
     u64 delta = taskc ? ( p->se.sum_exec_runtime - taskc->run_start_exec_ns ) : 0;
@@ -3970,6 +4049,7 @@ s32 BPF_STRUCT_OPS(init_task, struct task_struct *p,
     taskc->last_cpu         = nr_cpus;
     taskc->enq_cgid         = 0;
     taskc->rt_cpu           = nr_cpus;
+    taskc->cgmove_hold      = 0;
     taskc->starve_touch     = 0;
     taskc->bk_local         = 0;
     taskc->starve_cpu       = nr_cpus;
@@ -4108,12 +4188,18 @@ void BPF_STRUCT_OPS(cgroup_move, struct task_struct *p,
 #endif
 
     taskc->cgrp_rt_class = task_base_rt_class(p, to_cgc->rt_class);
+    if (cgmove_self_demotion(p, taskc)) {
+        /* self-demotion: keep the effective class until the write returns */
+        taskc->cgmove_hold = CGMOVE_HELD;
+        taskc->cgmove_hold_at = bpf_ktime_get_ns();
+        stat_inc(STAT_SELF_DEMOTE_HOLD);
+    } else {
+        taskc->cgmove_hold = 0;
+        if (!pi_waiters(taskc))
+            taskc->rt_class = taskc->cgrp_rt_class;
+    }
 #if LOCK_HINTING
-    if (!taskc->pi_waiter_cnt)
-        taskc->rt_class = taskc->cgrp_rt_class;
     taskc->current_cgid = to->kn->id;
-#else
-    taskc->rt_class = taskc->cgrp_rt_class;
 #endif
 
     if (to_cgc->rt_class)
