@@ -1,0 +1,6 @@
+services:
+  # On a separate client machine, keep Docker's default cgroup namespace.
+  ssh: {}
+  # On the scheduler host, UFS needs to resolve cgroups outside BenchBase.
+  local:
+    cgroup: host

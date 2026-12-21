@@ -80,11 +80,13 @@ To build and run the scheduler, you need the following dependencies:
    make
    ```
 
-## Experiments
+## Benchmark framework
 
-To reproduce the experiments from the paper, see the companion environment repository, which contains the Dockerfile and scripts used for the evaluation:
-
-https://github.com/normal-account/unfair_scheduler_env
+Use the [benchmark framework](benchmark/README.md) to compare UFS, EEVDF
+and `SCHED_RR` with TPC-C transactions and competing PostgreSQL Q17 queries.
+Follow the [setup guide](benchmark/INSTALL.md) for one or two hosts,
+then [run and compare workloads](benchmark/README.md#run-a-benchmark)
+from the `benchmark/` directory.
 
 ## Artifacts
 

@@ -1,0 +1,24 @@
+# Copy to environment.toml. No password goes in this file.
+# For one machine, change mode to "local". The hostnames, SSH settings and
+# client_cidr are unnecessary. PostgreSQL uses 127.0.0.1 and a /32 rule.
+[server]
+hostname = "db.example.org"  # PostgreSQL address reachable from the client
+container = "ufs-postgres"
+
+[client]
+mode = "ssh"  # "local" runs both containers on the database server
+hostname = "load.example.org"  # SSH destination or alias on the server
+container = "ufs-benchbase"
+
+# Optional. Omit these keys to use ~/.ssh/config and your SSH agent.
+[client.ssh]
+# user = "benchmark"
+# identity_file = "~/.ssh/id_ed25519"
+# port = 22
+
+[database]
+port = 5432
+name = "benchbase"
+user = "admin"
+# Restrict PostgreSQL connections to the load generator's source network.
+client_cidr = "192.0.2.10/32"

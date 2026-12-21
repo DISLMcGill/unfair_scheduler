@@ -1,0 +1,7 @@
+#!/bin/bash
+# The official image uses a socket-only server during init. Query the
+# maintenance DB so health checks never compete with tagged bench sessions.
+set -eu
+test -f "$PGDATA/.ufs-q17-ready"
+test "$(psql -XwAtq -U "$POSTGRES_USER" -d postgres \
+    -c "SELECT current_setting('listen_addresses') <> ''")" = t
