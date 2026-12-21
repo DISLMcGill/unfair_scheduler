@@ -73,6 +73,7 @@ class Environment:
             raise ValueError("Set database.client_cidr to the allowed client IP range before deploying")
         return dict(DB_HOST=self.server, DB_PORT=str(self.port), DB_NAME=self.database,
                     DB_LISTEN_ADDRESSES="127.0.0.1" if self.local else "*",
+                    BENCHBASE_MODE="local" if self.local else "ssh",
                     DB_USER=self.user, DB_CLIENT_CIDR=self.client_cidr,
                     SERVER_CONTAINER=self.server_container, CLIENT_CONTAINER=self.client_container)
 

@@ -24,8 +24,10 @@ runner can start it for each trial.
 Choose an idle server. UFS affects every process on the host while it's
 attached. The PostgreSQL container shares the host's network, PID and cgroup
 namespaces. It needs write access to the benchmark cgroups and the
-`SYS_NICE` capability to set real-time priorities. The client shares only
-the host network.
+`SYS_NICE` capability to set real-time priorities. BenchBase uses host
+networking in both modes. On a single machine, it also shares the host's
+cgroup namespace so UFS can look up cgroups outside the client container.
+On a separate machine, BenchBase keeps Docker's default cgroup namespace.
 
 Allow time for the first image builds and data load. The server needs room
 for the Q17 dataset, 32 TPC-C warehouses and PostgreSQL's write-ahead log.

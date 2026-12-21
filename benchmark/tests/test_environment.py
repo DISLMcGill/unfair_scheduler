@@ -37,6 +37,7 @@ class SiteTests(unittest.TestCase):
     def test_alias_default_and_connection_override(self):
         alias = config.load()
         self.assertFalse(alias.local)
+        self.assertEqual(alias.compose()["BENCHBASE_MODE"], "ssh")
         self.assertEqual(alias.compose()["DB_LISTEN_ADDRESSES"], "*")
         self.assertEqual(alias.ssh_command()[-1], "loadhost")
         self.assertTrue(set(["-i", "-p", "-l"]).isdisjoint(alias.ssh_command()))
@@ -62,6 +63,7 @@ class SiteTests(unittest.TestCase):
             self.path.write_text(data)
             site = config.load()
             self.assertTrue(site.local)
+            self.assertEqual(site.compose()["BENCHBASE_MODE"], "local")
             self.assertEqual(site.endpoint()["host"], "127.0.0.1")
             self.assertEqual(site.compose()["DB_HOST"], "127.0.0.1")
             self.assertEqual(site.compose()["DB_LISTEN_ADDRESSES"], "127.0.0.1")

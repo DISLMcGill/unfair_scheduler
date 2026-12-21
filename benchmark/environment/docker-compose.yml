@@ -33,6 +33,9 @@ services:
       retries: 3
 
   benchbase:
+    extends:
+      file: ./client-namespaces.yml
+      service: ${BENCHBASE_MODE:-ssh}
     init: true
     build: ./client
     container_name: ${CLIENT_CONTAINER:-ufs-benchbase}
