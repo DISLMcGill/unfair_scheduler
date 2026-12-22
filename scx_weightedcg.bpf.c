@@ -4320,6 +4320,9 @@ int BPF_STRUCT_OPS_SLEEPABLE(cgroup_init, struct cgroup *cgrp,
 
     cgc = bpf_cgrp_storage_get(&cgrp_ctx, cgrp, 0,
                 BPF_LOCAL_STORAGE_GET_F_CREATE);
+    /* removed but still online for sched_ext: no storage, no tasks, cgroup_exit() follows */
+    if (!cgc && (cgrp->self.refcnt.percpu_count_ptr & __PERCPU_REF_DEAD))
+        return 0;
     if (!cgc) {
         init_error("cgroup_init: cgrp_ctx allocation failed for cgroup %llu", cgid);
         ret = -ENOMEM;
