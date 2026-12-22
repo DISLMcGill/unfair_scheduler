@@ -8,6 +8,7 @@ import json
 import os
 import re
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -47,7 +48,11 @@ def sum_percpu_dump(entries) -> dict:
 
 
 def _bpftool(*args):
-    return json.loads(subprocess.run([BPFTOOL, "-j", *args], check=True, capture_output=True, text=True).stdout)
+    # a file, not a pipe: the first 4 KB would wake the driver, and the rest of the dump would count it
+    with tempfile.TemporaryFile("w+") as out:
+        subprocess.run([BPFTOOL, "-j", *args], check=True, stdout=out, stderr=subprocess.PIPE, text=True)
+        out.seek(0)
+        return json.load(out)
 
 
 def find_map(name: str) -> int:
