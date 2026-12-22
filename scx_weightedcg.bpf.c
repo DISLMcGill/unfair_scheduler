@@ -43,6 +43,26 @@ static __always_inline bool ufs_dsq_move_to_local(u64 dsq_id)
     return scx_bpf_dsq_move_to_local___ufs_v1(dsq_id);
 }
 
+#if RT_VTIME
+/* RT tasks waiting for a CPU that runs RT tasks, in vtime order: one DSQ per CPU */
+#define RT_DSQ_BASE	(1ULL << 56)
+#define RT_CHARGE_MIN	4	/* weight factors are capped to 1/RT_CHARGE_MIN..RT_CHARGE_MAX: */
+#define RT_CHARGE_MAX	64	/* a ratio of 256 bounds the wait */
+
+static __always_inline u64 rt_dsq(u32 cpu)
+{
+    return RT_DSQ_BASE | cpu;
+}
+
+static __always_inline bool is_rt_dsq(u64 dsq_id)
+{
+    return (dsq_id & ~(u64)(MAX_CPUS - 1)) == RT_DSQ_BASE;
+}
+
+/* not in older kernels */
+void scx_bpf_dsq_reenq___ufs(u64 dsq_id, u64 reenq_flags) __ksym __weak;
+#endif
+
 const u32 NR_CPUS_LOG = 96;
 #if RT_ACTIVE_CHECK
 const u64 BK_ACTIVE_SLICE_NS = 20000ULL;
@@ -99,7 +119,14 @@ struct cpu_ctx {
     u64         bk_cnt;
     u64         bk_cnt_pending;
 
-    u64 rt_vtime_now;   // min-vtime base for RT tasks on this CPU
+    u64 rt_vtime_now;   // RT vtime clock: vtime of the RT task that last started here
+#if RT_VTIME
+    /* the running RT task, for wakeup preemption (rt_vtime_behind()); rt_run_t0 0: none */
+    u64 rt_run_t0;      // when it started (bpf_ktime_get_ns())
+    u64 rt_run_v0;      // its vtime then
+    u32 rt_run_w;       // its weight and RT cgroup hweight (rt_charge())
+    u32 rt_run_hw;
+#endif
 
     u32 rt_claim_pid;  // 0 = free, else pid that reserved this cpu for RT
     u64 rt_assigned_cnt; // stable RT task assignments targeting this CPU
@@ -205,6 +232,11 @@ struct task_ctx {
 
 #if DEBUG || SHARED_FOREGROUND || WEIGHTED_FALLBACK_DSQ
     u64 run_start_exec_ns;
+#endif
+
+#if RT_VTIME
+    u32 rt_hweight;     // hweight of its RT cgroup at the last charge, 0 = none
+    u32 rt_vtime_cpu;   // CPU whose RT vtime clock dsq_vtime refers to, nr_cpus = none
 #endif
 
 #if DEBUG
@@ -1453,7 +1485,12 @@ static __always_inline enum pi_holder_queue pi_holder_queue(struct task_struct *
 
     if (!dsq)
         return PI_HOLDER_UNQUEUED;
-    return BPF_CORE_READ(dsq, id) & SCX_DSQ_FLAG_BUILTIN ? PI_HOLDER_LOCAL : PI_HOLDER_BK;
+    u64 id = BPF_CORE_READ(dsq, id);
+#if RT_VTIME
+    if (is_rt_dsq(id))
+        return PI_HOLDER_LOCAL;	/* runs by RT vtime on its CPU */
+#endif
+    return id & SCX_DSQ_FLAG_BUILTIN ? PI_HOLDER_LOCAL : PI_HOLDER_BK;
 }
 
 static long pg_rb_cb(const struct bpf_dynptr *dynptr, void *ctx)
@@ -2183,6 +2220,145 @@ static void set_bypassed_at(struct task_struct *p, struct task_ctx *taskc)
 	taskc->bypassed_at = p->se.sum_exec_runtime ?: (u64)-1;
 }
 
+#if RT_VTIME
+/*
+ * RT vtime for @used ns: by the task's weight and the hweight of its RT
+ * cgroup, so RT cgroups share a CPU by cpu.weight. The factor is capped to
+ * 1/RT_CHARGE_MIN..RT_CHARGE_MAX, so no task waits longer than about
+ * RT_CHARGE_MIN * RT_CHARGE_MAX slices for its turn. Nice >= 0 and any
+ * hweight give factors >= 1.
+ */
+static __always_inline u64 rt_charge_w(u64 used, u32 weight, u32 hweight)
+{
+    u64 c = used * 100 / (weight ?: 1) * HWEIGHT_ONE / (hweight ?: HWEIGHT_ONE);
+
+    if (c > used * RT_CHARGE_MAX)
+        return used * RT_CHARGE_MAX;
+    if (c < used / RT_CHARGE_MIN)
+        return used / RT_CHARGE_MIN;
+    return c;
+}
+
+static __always_inline u64 rt_charge(struct task_struct *p, struct task_ctx *taskc, u64 used)
+{
+    return rt_charge_w(used, p->scx.weight, taskc->rt_hweight);
+}
+
+/*
+ * Place @p on the RT vtime clock of @cpu, the vtime of the RT task that last
+ * started there. Is @p behind the RT task that runs there now, with the time
+ * that task ran so far charged? Then a waking @p may preempt it.
+ *
+ * A task from another CPU or from BK keeps its distance to the clock it came
+ * from. The lag is bounded to one slice, as enqueue() does for BK tasks:
+ * without the bound, a task that lags far behind, for example a new task next
+ * to RT tasks that ran for minutes, stays ahead of the others for that long.
+ * The lead is bounded to the largest charge of one slice. A boosted lock
+ * holder gets the whole slice of credit: RT tasks wait for it.
+ */
+static __always_inline bool rt_vtime_behind(struct task_struct *p, struct task_ctx *taskc,
+                                            u32 cpu, struct cpu_ctx *tgtc)
+{
+    u64 now_v = READ_ONCE(tgtc->rt_vtime_now);
+    u32 from = taskc->rt_vtime_cpu;
+
+    if (from != cpu) {
+        struct cpu_ctx *fromc = from < nr_cpus ? find_cpu_ctx(from) : NULL;
+        s64 d = fromc ? (s64)(p->scx.dsq_vtime - READ_ONCE(fromc->rt_vtime_now)) : 0;
+
+        p->scx.dsq_vtime = now_v + d;
+        taskc->rt_vtime_cpu = cpu;
+    }
+    if (time_before(p->scx.dsq_vtime, now_v - task_slice_ns)
+#if LOCK_HINTING
+        || READ_ONCE(taskc->pi_waiter_cnt)
+#endif
+        )
+        p->scx.dsq_vtime = now_v - task_slice_ns;
+    else if (time_before(now_v + RT_CHARGE_MAX * task_slice_ns, p->scx.dsq_vtime))
+        p->scx.dsq_vtime = now_v + RT_CHARGE_MAX * task_slice_ns;
+
+    u64 t0 = READ_ONCE(tgtc->rt_run_t0);
+    if (!t0)
+        return false;
+    u64 ran = time_delta(bpf_ktime_get_ns(), t0);
+    return time_before(p->scx.dsq_vtime, READ_ONCE(tgtc->rt_run_v0) +
+                       rt_charge_w(ran, READ_ONCE(tgtc->rt_run_w), READ_ONCE(tgtc->rt_run_hw)));
+}
+
+/*
+ * Queue RT task @p for @cpu, which runs or has queued RT tasks: in its RT DSQ,
+ * by vtime. dispatch() runs the lowest vtime next, once the local DSQ is
+ * empty: never insert there behind @p's back, or RT tasks that take turns in
+ * it starve the RT DSQ.
+ */
+static __always_inline void rt_queue(struct task_struct *p, u32 cpu, u64 enq_flags,
+                                     bool preempt)
+{
+    scx_bpf_dsq_insert_vtime(p, rt_dsq(cpu), task_slice_ns, p->scx.dsq_vtime,
+                             enq_flags & ~(SCX_ENQ_HEAD | SCX_ENQ_PREEMPT));
+    /* the CPU may have gone idle since the caller looked */
+    scx_bpf_kick_cpu(cpu, preempt ? SCX_KICK_PREEMPT : SCX_KICK_IDLE);
+}
+
+/* time @p ran since running() */
+static __always_inline u64 ran_ns(struct task_struct *p, struct task_ctx *taskc)
+{
+#if DEBUG || SHARED_FOREGROUND || WEIGHTED_FALLBACK_DSQ
+    return p->se.sum_exec_runtime - taskc->run_start_exec_ns;
+#else
+    return task_slice_ns > p->scx.slice ? task_slice_ns - p->scx.slice : 0;
+#endif
+}
+
+/*
+ * Does RT task @prev keep the CPU over the queued head at @head_v? It does if
+ * its slice ended and its vtime, with that slice charged, is not behind.
+ */
+static __always_inline bool rt_prev_keeps_cpu(struct task_struct *prev, u32 cpu, u64 head_v)
+{
+    struct task_ctx *ptc;
+    u64 prev_v;
+
+    /* it must still be runnable; kthreads are not ordered by RT vtime */
+    if (!prev || !(prev->scx.flags & SCX_TASK_QUEUED) || is_kthread(prev))
+        return false;
+
+    ptc = bpf_task_storage_get(&task_ctx, prev, 0, 0);
+    if (!ptc || !ptc->rt_class || counted_cpu(ptc) != cpu)
+        return false;
+
+    /* stopping() has not charged this slice yet */
+    prev_v = prev->scx.dsq_vtime + rt_charge(prev, ptc, ran_ns(prev, ptc));
+    return !time_before(head_v, prev_v);
+}
+
+/*
+ * Run the queued RT task with the lowest vtime. If @prev keeps the CPU,
+ * dispatch nothing: its SCX_ENQ_LAST enqueue puts it back.
+ */
+static __always_inline bool rt_dispatch(u32 cpu, struct task_struct *prev)
+{
+    u64 dsq = rt_dsq(cpu), head_v = 0;
+    struct task_struct *q;
+    bool found = false;
+
+    if (scx_bpf_dsq_nr_queued(dsq) <= 0)
+        return false;
+    bpf_for_each(scx_dsq, q, dsq, 0) {
+        head_v = q->scx.dsq_vtime;
+        found = true;
+        break;
+    }
+    if (!found)
+        return false;
+
+    if (rt_prev_keeps_cpu(prev, cpu, head_v))
+        return true;
+    return ufs_dsq_move_to_local(dsq);
+}
+#endif
+
 #if PIN_TASKS && !LOCK_HINTING && !DEBUG
 /* A valid assignment already identifies the destination. Claim a slot
  * once and use the prior occupancy to decide whether to compare vtime. */
@@ -2212,23 +2388,20 @@ static __always_inline s32 try_wake_assigned_rt(struct task_struct *p,
 
     u64 flags = SCX_ENQ_CPU_SELECTED;
     u64 previous = cnt_add(taskc, target, cpu, true, pid);
-    if (!previous)
-        flags |= SCX_ENQ_HEAD | SCX_ENQ_PREEMPT;
 #if RT_VTIME
-    else {
-        u64 lag = time_delta(target->rt_vtime_now, p->scx.dsq_vtime);
-
-        /* Small debts get the next turn. Only interrupt a foreground
-         * peer if the first waiter is over half a virtual slice behind. */
-        if (lag)
-            flags |= SCX_ENQ_HEAD;
-        if (previous == 1 && lag > task_slice_ns / 2)
-            flags |= SCX_ENQ_PREEMPT;
-    }
+    bool behind = rt_vtime_behind(p, taskc, cpu, target);
 #endif
     taskc->rt_cpu = cpu;
     taskc->sel_cpu = nr_cpus;
     stat_inc(STAT_DIRECT_RT);
+#if RT_VTIME
+    if (previous) {
+        rt_queue(p, cpu, 0, behind);
+        return cpu;
+    }
+#endif
+    if (!previous)
+        flags |= SCX_ENQ_HEAD | SCX_ENQ_PREEMPT;
     /* starvation guard: queue behind starved local BK tasks */
     if (target->guard_no_head)
         flags &= ~SCX_ENQ_HEAD;
@@ -2450,27 +2623,6 @@ static __always_inline s32 guard_pick_cpu(struct task_struct *p)
     return (u32)cpu < nr_cpus ? cpu : -1;
 }
 
-#if RT_VTIME
-/*
- * Is @p behind the RT tasks of the CPU of @tgtc in RT vtime? Such a task is
- * queued at the head of the local DSQ.
- *
- * Cap lag at one slice so newcomers cannot keep jumping the queue.
- * A short run after an interruption can still leave enough lag to
- * preempt a peer on direct wakeup.
- */
-static __always_inline bool rt_vtime_behind(struct task_struct *p,
-                                            struct cpu_ctx *tgtc)
-{
-    u64 now_v = __sync_fetch_and_add(&tgtc->rt_vtime_now, 0);
-    u64 floor = now_v - task_slice_ns;
-
-    if (time_before(p->scx.dsq_vtime, floor))
-        p->scx.dsq_vtime = floor;
-
-    return time_delta(now_v, p->scx.dsq_vtime) > 0;
-}
-#endif
 
 s32 BPF_STRUCT_OPS(select_cpu, struct task_struct *p, s32 prev_cpu, u64 wake_flags)
 {
@@ -2538,10 +2690,10 @@ s32 BPF_STRUCT_OPS(select_cpu, struct task_struct *p, s32 prev_cpu, u64 wake_fla
                     __sync_fetch_and_add(&tgtc->pi_boost_cnt, 0) > 0;
 #endif
                 #if RT_VTIME
+                /* on the CPU's clock even when it is idle or runs BK */
+                is_behind = rt_vtime_behind(p, taskc, tgt, tgtc);
                 if ( !is_idle && !can_kick )
                 {
-                    // Determine if task should be enqueued at head or not
-                    is_behind = rt_vtime_behind(p, tgtc);
 
                     log("\tselect_cpu: pid %d cpu %u behind=%d (dsq_vtime=%llu)", cgc->rt_class, p->pid, tgt, is_behind, p->scx.dsq_vtime);
                 }
@@ -2558,6 +2710,11 @@ s32 BPF_STRUCT_OPS(select_cpu, struct task_struct *p, s32 prev_cpu, u64 wake_fla
             if (tgtc && tgtc->guard_no_head)
                 rt_flags &= ~SCX_ENQ_HEAD;
 
+#if RT_VTIME
+            if (tgtc && !is_idle && !can_kick)
+                rt_queue(p, tgt, 0, is_behind && !pi_block_preempt);
+            else
+#endif
             scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | tgt, task_slice_ns, rt_flags);
 
             #if !PIN_TASKS
@@ -2892,10 +3049,10 @@ void BPF_STRUCT_OPS(enqueue, struct task_struct *p, u64 enq_flags)
         if (tgtc)
         {
             #if RT_VTIME
+            /* on the CPU's clock even when it is idle or runs BK */
+            is_behind = rt_vtime_behind(p, taskc, tgt, tgtc);
             if ( !is_idle && !can_kick )
             {
-                // Determine if task should be enqueued at head or not
-                is_behind = rt_vtime_behind(p, tgtc);
 
                 log("\tenqueue: pid %d cpu %u behind=%d (dsq_vtime=%llu)", cgc->rt_class, p->pid, tgt, is_behind, p->scx.dsq_vtime);
             }
@@ -2925,6 +3082,12 @@ void BPF_STRUCT_OPS(enqueue, struct task_struct *p, u64 enq_flags)
         
 #if WEIGHTED_FALLBACK_DSQ
         taskc->fallback_weighted = 0;
+#endif
+#if RT_VTIME
+        /* SCX_ENQ_LAST: dispatch() let @p keep the CPU (rt_dispatch()) */
+        if (tgtc && !is_idle && !can_kick && !(enq_flags & SCX_ENQ_LAST))
+            rt_queue(p, tgt, enq_flags, is_behind && (enq_flags & SCX_ENQ_WAKEUP));
+        else
 #endif
         scx_bpf_dsq_insert( p, SCX_DSQ_LOCAL_ON | tgt, task_slice_ns, rt_flags );
 
@@ -3198,6 +3361,20 @@ void BPF_STRUCT_OPS(running, struct task_struct *p)
 #if DEBUG || SHARED_FOREGROUND || WEIGHTED_FALLBACK_DSQ
         taskc->run_start_exec_ns = p->se.sum_exec_runtime;
 #endif
+#if RT_VTIME
+        /* the RT vtime clock: the task that starts, the lowest queued (rt_dispatch());
+         * kthreads are not ordered by RT vtime */
+        if (cpuc && rt_class && !is_kthread(p)) {
+            if (time_before(cpuc->rt_vtime_now, p->scx.dsq_vtime))
+                WRITE_ONCE(cpuc->rt_vtime_now, p->scx.dsq_vtime);
+            WRITE_ONCE(cpuc->rt_run_v0, p->scx.dsq_vtime);
+            WRITE_ONCE(cpuc->rt_run_w, p->scx.weight);
+            WRITE_ONCE(cpuc->rt_run_hw, taskc->rt_hweight);
+            WRITE_ONCE(cpuc->rt_run_t0, bpf_ktime_get_ns());
+        } else if (cpuc) {
+            WRITE_ONCE(cpuc->rt_run_t0, 0);
+        }
+#endif
     } else {
         scx_bpf_error("running: task_ctx lookup failed for pid %d", p->pid);
     }
@@ -3317,6 +3494,24 @@ static __always_inline void cgmove_apply(struct task_struct *p,
     stat_inc(STAT_SELF_DEMOTE_RELEASE);
 }
 
+/* vtime for @used ns; RT tasks of an RT cgroup also by its hweight (rt_charge()) */
+static __always_inline u64 task_charge(struct task_struct *p, struct task_ctx *taskc,
+                                       struct cgroup *cgrp, struct cgrp_ctx *cgc,
+                                       int rt_class, u64 used)
+{
+#if RT_VTIME
+    if (rt_class && cgrp && cgc && cgc->rt_class && !is_kthread(p)) {
+        cgrp_refresh_hweight(cgrp, cgc);
+        taskc->rt_hweight = cgc->hweight;
+        return rt_charge(p, taskc, used);
+    }
+    taskc->rt_hweight = 0;
+    if (!rt_class)
+        taskc->rt_vtime_cpu = nr_cpus;	/* BK vtime: off every RT clock */
+#endif
+    return used * 100 / p->scx.weight;
+}
+
 void BPF_STRUCT_OPS(stopping, struct task_struct *p, bool runnable)
 {
     struct task_ctx *taskc;
@@ -3376,23 +3571,12 @@ void BPF_STRUCT_OPS(stopping, struct task_struct *p, bool runnable)
             used = p->se.sum_exec_runtime - taskc->run_start_exec_ns;
         p->scx.dsq_vtime += used * HWEIGHT_ONE / (cgc->hweight ?: 1);
     } else {
-        p->scx.dsq_vtime += used * 100 / p->scx.weight;
+        p->scx.dsq_vtime += task_charge(p, taskc, cgrp, cgc, rt_class, used);
     }
     taskc->fallback_weighted = 0;
     taskc->fallback_slice_ns = 0;
 #else
-    p->scx.dsq_vtime += used * 100 / p->scx.weight;
-#endif
-
-#if RT_VTIME
-    /* kthreads are not ordered by RT vtime, don't let them advance it */
-    if (cpuc && rt_class && !is_kthread(p))
-    {
-        u64 v = p->scx.dsq_vtime;
-        u64 cur = __sync_fetch_and_add(&cpuc->rt_vtime_now, 0);
-        if (time_before(cur, v))
-            __sync_val_compare_and_swap(&cpuc->rt_vtime_now, cur, v);
-    }
+    p->scx.dsq_vtime += task_charge(p, taskc, cgrp, cgc, rt_class, used);
 #endif
 
 	if (cgc && taskc->bypassed_at)
@@ -3408,6 +3592,10 @@ void BPF_STRUCT_OPS(stopping, struct task_struct *p, bool runnable)
 log_and_out:
 /* Clear per-CPU current cgid only on sleep so select_cpu can consider this CPU again */
 
+#if RT_VTIME
+    if (cpuc)
+        WRITE_ONCE(cpuc->rt_run_t0, 0);	/* no RT task runs here until the next running() */
+#endif
     if ( taskc )
     {
         u32 cnt_cpu = cnt_release(taskc, p->pid, cgid);
@@ -3868,6 +4056,12 @@ void BPF_STRUCT_OPS(dispatch, s32 cpu, struct task_struct *prev)
     // --- END BYPASS ---
 #endif
 
+#if RT_VTIME
+    /* not by rt_cnt: cgroup_move() and an ending boost take the count of a queued task */
+    if (rt_dispatch(cpu, prev))
+        return;
+#endif
+
     if (!cpuc->cur_bk_cgid)
         goto pick_next_cgroup;
 
@@ -4075,6 +4269,10 @@ s32 BPF_STRUCT_OPS(init_task, struct task_struct *p,
     taskc->fallback_slice_ns = 0;
     taskc->fallback_weighted = 0;
 #endif
+#if RT_VTIME
+    taskc->rt_hweight       = 0;
+    taskc->rt_vtime_cpu     = nr_cpus;
+#endif
 
     if (!(cgc = find_cgrp_ctx(args->cgroup)))
         return -ENOENT;
@@ -4251,6 +4449,16 @@ s32 BPF_STRUCT_OPS_SLEEPABLE(init)
         scx_bpf_error("init: scx_bpf_create_dsq(FALLBACK_DSQ) failed (%d)", ret);
         return ret;
     }
+#if RT_VTIME
+    u32 c;
+    bpf_for(c, 0, nr_cpus) {
+        ret = scx_bpf_create_dsq(rt_dsq(c), -1);
+        if (ret) {
+            scx_bpf_error("init: scx_bpf_create_dsq(rt_dsq(%u)) failed (%d)", c, ret);
+            return ret;
+        }
+    }
+#endif
 
     /* starvation guard; the timer may move tasks, as it runs unlocked */
     if (!starve_guard_ms)
@@ -4292,6 +4500,10 @@ void BPF_STRUCT_OPS(cpu_release, s32 cpu, struct scx_cpu_release_args *args)
     if (cpuc)
         WRITE_ONCE(cpuc->released, 1);
     scx_bpf_reenqueue_local();
+#if RT_VTIME
+    if (bpf_ksym_exists(scx_bpf_dsq_reenq___ufs))
+        scx_bpf_dsq_reenq___ufs(rt_dsq(cpu), 0);
+#endif
 }
 
 void BPF_STRUCT_OPS(cpu_acquire, s32 cpu, struct scx_cpu_acquire_args *args)
