@@ -3155,6 +3155,9 @@ void BPF_STRUCT_OPS(enqueue, struct task_struct *p, u64 enq_flags)
             log("\tenqueue: direct kick IDLE CPU %d for pid %d", cgc->rt_class, tgt, p->pid);
             scx_bpf_kick_cpu(tgt, SCX_KICK_IDLE);
         }
+        /* ENQ_LAST: this CPU already picked idle, make it dispatch again */
+        else if (enq_flags & SCX_ENQ_LAST)
+            scx_bpf_kick_cpu(tgt, SCX_KICK_IDLE);
         else if ( can_kick || is_behind )
         {
             //log("\tenqueue: direct kick PREEMPT CPU %d for pid %d ", /*cgc->rt_class*/2, tgt, p->pid);
