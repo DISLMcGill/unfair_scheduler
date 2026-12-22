@@ -2219,10 +2219,10 @@ static __always_inline s32 try_wake_assigned_rt(struct task_struct *p,
         u64 lag = time_delta(target->rt_vtime_now, p->scx.dsq_vtime);
 
         /* Small debts get the next turn. Only interrupt a foreground
-         * peer if the first waiter is over a virtual slice behind. */
+         * peer if the first waiter is over half a virtual slice behind. */
         if (lag)
             flags |= SCX_ENQ_HEAD;
-        if (previous == 1 && lag > task_slice_ns)
+        if (previous == 1 && lag > task_slice_ns / 2)
             flags |= SCX_ENQ_PREEMPT;
     }
 #endif
@@ -2455,18 +2455,18 @@ static __always_inline s32 guard_pick_cpu(struct task_struct *p)
  * Is @p behind the RT tasks of the CPU of @tgtc in RT vtime? Such a task is
  * queued at the head of the local DSQ.
  *
- * The lag is bounded to one slice first, as enqueue() does for BK tasks.
- * Without the bound, a task that lags far behind,
- * for example a new task next to RT tasks that ran for minutes, stays behind for
- * that long and keeps getting ahead of every task queued at the tail.
+ * Cap lag at one slice so newcomers cannot keep jumping the queue.
+ * A short run after an interruption can still leave enough lag to
+ * preempt a peer on direct wakeup.
  */
 static __always_inline bool rt_vtime_behind(struct task_struct *p,
                                             struct cpu_ctx *tgtc)
 {
     u64 now_v = __sync_fetch_and_add(&tgtc->rt_vtime_now, 0);
+    u64 floor = now_v - task_slice_ns;
 
-    if (time_before(p->scx.dsq_vtime, now_v - task_slice_ns))
-        p->scx.dsq_vtime = now_v - task_slice_ns;
+    if (time_before(p->scx.dsq_vtime, floor))
+        p->scx.dsq_vtime = floor;
 
     return time_delta(now_v, p->scx.dsq_vtime) > 0;
 }
