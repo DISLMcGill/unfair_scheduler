@@ -11,7 +11,7 @@ import pytest
 
 from ufs import limits, skip
 from ufs.load import BUSY, Procs, affinity_hopper, busy, busy_loops, nproc, require, stress_ng
-from ufs.measure import SchedStat, Window
+from ufs.measure import SchedStat, Window, last_cpu
 
 
 @pytest.mark.quick
@@ -176,3 +176,87 @@ def test_lone_bk_task_gets_a_cpu(scheduler, layout, record_property):
     share = bk / w.elapsed
     record_property("bk_share", round(share, 3))
     assert share >= (0.85 if limits.VM else 0.95), f"a lone BK task got {share:.2f} of a CPU"
+
+
+@pytest.mark.quick
+def test_rt_loops_cover_all_cpus(scheduler, layout, record_property):
+    """One RT busy loop per CPU, started and stopped in 8 rounds next to one
+    BK busy loop per CPU: in every round, each CPU must get an RT loop, so BK
+    gets no CPU. RT tasks are assigned to the CPU with the fewest assigned RT
+    tasks, sleeping ones included, so two loops can get the same CPU."""
+    rounds = []
+    with busy_loops(layout.bk, nproc()):
+        for _ in range(8):
+            with busy_loops(layout.hw, nproc()) as rt:
+                time.sleep(0.5)
+                w = Window(layout.bk, layout.hw)
+                time.sleep(1.5)
+                bk_s, _ = w.stop()
+                rounds.append((round(bk_s / w.elapsed, 3), sorted(last_cpu(p) for p in rt.pids)))
+        scheduler.assert_healthy()
+    record_property("bk_cpus_and_rt_loop_cpus", rounds)
+    bad = [r for r in rounds if r[0] > 0.1]
+    assert not bad, f"{len(bad)} of {len(rounds)} rounds left CPU time to BK under RT saturation: {bad}"
+
+
+SHORT_RT = "import time\nwhile True:\n time.sleep(0.005)\n t = time.perf_counter()\n while time.perf_counter() - t < 0.0005: pass"
+
+
+@pytest.mark.quick
+def test_moved_rt_loop_does_not_let_bk_run(scheduler, layout, record_property):
+    """One RT busy loop per CPU, started and stopped in 8 rounds, next to RT
+    tasks that wake all the time. If two loops were assigned to one CPU, one
+    moves. BK must not run where it was preempted, nor where it left."""
+    rounds = []
+    with busy_loops(layout.bk, 1) as bk, busy_loops(layout.hw, 3, ["python3", "-c", SHORT_RT]):
+        for _ in range(8):
+            with busy_loops(layout.hw, nproc()):
+                time.sleep(0.5)
+                before = SchedStat.of(bk.pids[0])
+                time.sleep(1.5)
+                rounds.append(round((SchedStat.of(bk.pids[0]) - before).cpu_ns / 1e6, 1))
+        scheduler.assert_healthy()
+    record_property("bk_ms_per_round", rounds)
+    assert max(rounds) < 30, f"the BK loop ran during RT saturation, ms per 1.5 s round: {rounds}"
+
+
+LOCKING_RT = """
+import fcntl, random, sys, time
+end = time.perf_counter() + float(sys.argv[1])
+locks = [open(f, "w") for f in sys.argv[2:]]
+def spin(s):
+    t = time.perf_counter() + s
+    while time.perf_counter() < t:
+        pass
+worst = 0
+while time.perf_counter() < end:
+    t = time.perf_counter()
+    spin(0.0001)
+    f = random.choice(locks)
+    fcntl.flock(f, fcntl.LOCK_EX)
+    spin(0.0003)
+    fcntl.flock(f, fcntl.LOCK_UN)
+    time.sleep(0.00002)
+    worst = max(worst, time.perf_counter() - t)
+print(worst)
+"""
+
+
+@pytest.mark.quick
+def test_no_cpu_sleeps_with_a_queued_rt_task(scheduler, layout, record_property, tmp_path):
+    """Short RT tasks of two weights, twice as many as CPUs, share 4 locks. If
+    a preempted task leaves a CPU that dispatch() gave back to it, that CPU
+    sleeps with an RT task in its queue, and the others wait for its lock."""
+    files = [str(tmp_path / f"lock{i}") for i in range(4)]
+    rt = Procs()
+    try:
+        with busy_loops(layout.bk, nproc()):
+            for name, weight in (("hw_a", 100), ("hw_b", 67)):
+                rt.start(layout.child(name, weight=weight), ["python3", "-c", LOCKING_RT, "15", *files], nproc(),
+                         stdout=subprocess.PIPE, text=True)
+            worst = max(float(p.communicate(timeout=60)[0]) for p in rt.procs)
+        scheduler.assert_healthy()
+    finally:
+        rt.stop()
+    record_property("longest_round_ms", round(1000 * worst))
+    assert worst < 0.1, f"an RT task waited {worst:.2f} s"

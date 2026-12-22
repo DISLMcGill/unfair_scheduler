@@ -113,6 +113,8 @@ struct cpu_ctx {
     u32         fallback_round;
 #endif
     u64         rt_cnt;
+    u32         rt_bound_pid;   /* the last CPU-bound RT task enqueued again here, and when */
+    u64         rt_bound_at;
 #if LOCK_HINTING
     u64         pi_boost_cnt;
 #endif
@@ -200,6 +202,7 @@ struct task_ctx {
     u32     cnt_at;
 
     u32     last_cpu;       // where it last ran
+    u64     slept_exec_ns;  // its sum_exec_runtime when it last slept
 
 #if LOCK_HINTING
     u32     pi_boosted_cpu; // CPU temporarily reserved for PI boost
@@ -1895,31 +1898,74 @@ static void release_rt_cpu_assignment(struct task_struct *p,
 
 #if PIN_TASKS
 /*
- * @cpu, the task's assigned CPU, is taken by a higher sched class: run where
- * it last ran unless an RT task is there, else on an idle CPU, else on a CPU
- * that runs BK work, until @cpu is back (the assignment stays).
+ * @cpu is taken by a higher sched class or by another RT task: run where the
+ * task last ran unless an RT task is there, else on an idle CPU, else on a CPU
+ * that runs BK work (the assignment stays).
  */
 static __always_inline u32 rt_cpu_elsewhere(struct task_struct *p, u32 cpu)
 {
     s32 alt = scx_bpf_task_cpu(p);
-    u32 c;
+    u32 c, bk = nr_cpus;
 
     if (alt >= 0 && (u32)alt != cpu && (u32)alt < nr_cpus &&
         bpf_cpumask_test_cpu(alt, p->cpus_ptr) &&
         cpu_cls(alt, p->pid) != CPU_RT && !cpu_released(alt))
         return alt;
 
-    alt = __COMPAT_scx_bpf_pick_idle_cpu_node(p->cpus_ptr,
-            __COMPAT_scx_bpf_cpu_node(cpu), 0);
-    if (alt >= 0 && (u32)alt < nr_cpus)
-        return alt;
-
     bpf_for(c, 0, nr_cpus) {
-        if (c != cpu && bpf_cpumask_test_cpu(c, p->cpus_ptr) &&
-            cpu_cls(c, p->pid) == CPU_BK && !cpu_released(c))
+        enum cpu_runcls cls;
+
+        if (c == cpu || !bpf_cpumask_test_cpu(c, p->cpus_ptr) || cpu_released(c))
+            continue;
+        /* RT first: a CPU is idle for a moment, too, when its RT task starts a new slice */
+        cls = cpu_cls(c, p->pid);
+        if (cls == CPU_RT)
+            continue;
+        if (scx_bpf_test_and_clear_cpu_idle(c))
             return c;
+        if (cls == CPU_BK && bk == nr_cpus)
+            bk = c;
     }
-    return cpu;
+    return bk < nr_cpus ? bk : cpu;
+}
+
+/* Is @cpu valid, not taken by a higher sched class, and still allowed for @p? */
+static __always_inline bool rt_can_stay_on(struct task_struct *p, s32 cpu)
+{
+    return cpu >= 0 && (u32)cpu < nr_cpus && !cpu_released(cpu) &&
+           bpf_cpumask_test_cpu(cpu, p->cpus_ptr);
+}
+
+/*
+ * The CPU for an RT task that is enqueued again without having slept: its
+ * current one. Of two CPU-bound tasks, one leaves it for a CPU without RT work.
+ * nr_cpus: it cannot stay.
+ */
+static __always_inline u32 rt_cpu_requeue(struct task_struct *p, struct task_ctx *taskc,
+                                          u64 enq_flags)
+{
+    s32 last = scx_bpf_task_cpu(p);
+    struct cpu_ctx *cpuc;
+    bool shared;
+    u64 now;
+
+    /* get_or_assign_rt_cpu() may assign an RT CPU: keep it second */
+    if (!rt_can_stay_on(p, last) ||
+        get_or_assign_rt_cpu(p, (const struct cpumask *)p->cpus_ptr) >= nr_cpus)
+        return nr_cpus;
+    cpuc = find_cpu_ctx(last);
+    /* CPU-bound: ran for a slice since it last slept */
+    if (!cpuc || p->se.sum_exec_runtime - taskc->slept_exec_ns < task_slice_ns)
+        return last;
+
+    now = scx_bpf_now();
+    shared = cpuc->rt_bound_pid != p->pid && now - cpuc->rt_bound_at < 4 * task_slice_ns;
+    cpuc->rt_bound_pid = p->pid;
+    cpuc->rt_bound_at = now;
+    /* ENQ_LAST: dispatch() gave it the CPU, which would go idle without it */
+    if (!shared || (enq_flags & SCX_ENQ_LAST) || cpu_cls(last, p->pid) != CPU_RT)
+        return last;
+    return rt_cpu_elsewhere(p, last);
 }
 
 static u32 pick_cpu_to_kick_for_rt(struct task_struct *p, u32 hint_cpu,
@@ -3034,8 +3080,17 @@ void BPF_STRUCT_OPS(enqueue, struct task_struct *p, u64 enq_flags)
         }
         else
         {
-            tgt = pick_cpu_to_kick_for_rt(p, taskc->last_cpu, &is_idle, &can_kick);
+#if PIN_TASKS
+            if (!(enq_flags & SCX_ENQ_WAKEUP))
+                tgt = rt_cpu_requeue(p, taskc, enq_flags);
+#endif
+            if (tgt >= nr_cpus)
+                tgt = pick_cpu_to_kick_for_rt(p, taskc->last_cpu, &is_idle, &can_kick);
             cls = cpu_cls(tgt, p->pid);
+#if PIN_TASKS
+            is_idle  = (cls == CPU_IDLING);
+            can_kick = (cls == CPU_BK);
+#endif
             taskc->sel_cls = cls;
         }
 
@@ -3599,6 +3654,9 @@ log_and_out:
     if ( taskc )
     {
         u32 cnt_cpu = cnt_release(taskc, p->pid, cgid);
+
+        if (!runnable)
+            taskc->slept_exec_ns = p->se.sum_exec_runtime;
 
         if ( cnt_cpu < nr_cpus && cnt_cpu != cpu )
         {
@@ -4253,6 +4311,7 @@ s32 BPF_STRUCT_OPS(init_task, struct task_struct *p,
     taskc->cnt_at           = CNT_NONE;
     taskc->sel_cpu          = nr_cpus;
     taskc->last_cpu         = nr_cpus;
+    taskc->slept_exec_ns    = p->se.sum_exec_runtime;
     taskc->enq_cgid         = 0;
     taskc->rt_cpu           = nr_cpus;
     taskc->cgmove_hold      = 0;
