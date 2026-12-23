@@ -165,6 +165,8 @@ struct cgrp_ctx {
 	u32			hweight;
 	u32			nr_fallback;	// runnable tasks using weighted fallback
 	u64			child_weight_sum;
+	u64			rt_weight_sum;	// child_weight_sum of its RT cgroups only
+	u32			rt_hweight;	// share among the RT cgroups, for the RT charge
 	u64			hweight_gen;
 	s64			cvtime_delta;
 	u64			tvtime_now;
@@ -1624,6 +1626,17 @@ static __always_inline void pg_rb_try_drain(void)
 
 #endif /* LOCK_HINTING */
 
+/*
+ * @cgc's share among the RT cgroups: its part of the parent's RT share by
+ * weight. A BK cgroup, or one with no active RT sibling, inherits the parent's.
+ */
+static __always_inline u32 rt_child_hweight(struct cgrp_ctx *pcgc, struct cgrp_ctx *cgc)
+{
+    if (!cgc->rt_class || !pcgc->rt_weight_sum)
+        return pcgc->rt_hweight;
+    return div_round_up((u64)pcgc->rt_hweight * cgc->weight, pcgc->rt_weight_sum);
+}
+
 static void cgrp_refresh_hweight(struct cgroup *cgrp, struct cgrp_ctx *cgc)
 {
     int level;
@@ -1649,6 +1662,7 @@ static void cgrp_refresh_hweight(struct cgroup *cgrp, struct cgrp_ctx *cgc)
 
         if (!level) {
             cgc->hweight = HWEIGHT_ONE;
+            cgc->rt_hweight = HWEIGHT_ONE;
             cgc->hweight_gen = hweight_gen;
         } else {
             struct cgrp_ctx *pcgc;
@@ -1671,6 +1685,7 @@ static void cgrp_refresh_hweight(struct cgroup *cgrp, struct cgrp_ctx *cgc)
                 cgc->hweight =
                     div_round_up(pcgc->hweight * cgc->weight,
                             pcgc->child_weight_sum);
+                cgc->rt_hweight = rt_child_hweight(pcgc, cgc);
             }
             bpf_spin_unlock(&cgv_tree_lock);
 
@@ -3255,6 +3270,17 @@ out_release:
 }
 
 /*
+ * Add @delta to the active children's weight in @pcgc, for child @cgc.
+ * RT children count in rt_weight_sum, too. The caller holds cgv_tree_lock.
+ */
+static __always_inline void add_child_weight(struct cgrp_ctx *pcgc, struct cgrp_ctx *cgc, s64 delta)
+{
+    pcgc->child_weight_sum += delta;
+    if (cgc->rt_class)
+        pcgc->rt_weight_sum += delta;
+}
+
+/*
 * Walk the cgroup tree to update the active weight sums as tasks wake up and
 * sleep. The weight sums are used as the base when calculating the proportion a
 * given cgroup or task is entitled to at each level.
@@ -3324,7 +3350,7 @@ static void update_active_weight_sums(struct cgroup *cgrp, bool runnable)
                 updated = true;
                 if (pcgc) {
                     propagate = true;
-                    pcgc->child_weight_sum += cgc->weight;
+                    add_child_weight(pcgc, cgc, cgc->weight);
                 }
             }
         } else {
@@ -3332,7 +3358,7 @@ static void update_active_weight_sums(struct cgroup *cgrp, bool runnable)
                 updated = true;
                 if (pcgc) {
                     propagate = true;
-                    pcgc->child_weight_sum -= cgc->weight;
+                    add_child_weight(pcgc, cgc, -(s64)cgc->weight);
                 }
             }
         }
@@ -3560,7 +3586,7 @@ static __always_inline u64 task_charge(struct task_struct *p, struct task_ctx *t
 #if RT_VTIME
     if (rt_class && cgrp && cgc && cgc->rt_class && !is_kthread(p)) {
         cgrp_refresh_hweight(cgrp, cgc);
-        taskc->rt_hweight = cgc->hweight;
+        taskc->rt_hweight = cgc->rt_hweight;
         return rt_charge(p, taskc, used);
     }
     taskc->rt_hweight = 0;
@@ -3760,8 +3786,9 @@ void BPF_STRUCT_OPS(cgroup_set_weight, struct cgroup *cgrp, u32 weight)
     }
 
     bpf_spin_lock(&cgv_tree_lock);
+    /* the parent's sums hold the weights of its active children only */
     if (pcgc && cgc->nr_active)
-        pcgc->child_weight_sum += (s64)weight - cgc->weight;
+        add_child_weight(pcgc, cgc, (s64)weight - cgc->weight);
     cgc->weight = weight;
     bpf_spin_unlock(&cgv_tree_lock);
 

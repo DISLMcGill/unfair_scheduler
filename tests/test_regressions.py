@@ -2,6 +2,7 @@
 ejecting the scheduler) before its fix."""
 
 import ctypes
+import os
 import platform
 import subprocess
 import threading
@@ -260,3 +261,55 @@ def test_no_cpu_sleeps_with_a_queued_rt_task(scheduler, layout, record_property,
         rt.stop()
     record_property("longest_round_ms", round(1000 * worst))
     assert worst < 0.1, f"an RT task waited {worst:.2f} s"
+
+
+BURSTY_WAKER = """
+import os, time
+while True:
+    end = time.perf_counter() + 0.002
+    while time.perf_counter() < end:
+        pass
+    os.write(1, b"x")
+    time.sleep(0.001)
+"""
+CLIENT = """
+import os
+while os.read(0, 1):
+    pass
+"""
+
+
+@pytest.mark.quick
+def test_bk_client_does_not_slow_an_rt_task(scheduler, layout, record_property):
+    """An RT task shares a CPU with an RT busy loop of another cgroup. It wakes
+    a BK client on another CPU right before it sleeps, as a database backend
+    does. The client's cgroup must not change the RT task's share."""
+    if nproc() < 2:
+        skip("needs 2 CPUs")
+    waker = layout.child("hw_waker", weight=100, cpus="1")
+    loop = layout.child("hw_loop", weight=100, cpus="1")
+    client = layout.child("client", weight=10000, cpus="0")
+    share = {}
+    with busy_loops(loop, 1):
+        for reader in ("none", "BK"):
+            r, w = os.pipe()
+            procs = Procs()
+            try:
+                if reader == "BK":
+                    procs.start(client, ["python3", "-c", CLIENT], stdin=r)
+                    out = w
+                else:
+                    out = subprocess.DEVNULL
+                procs.start(waker, ["python3", "-c", BURSTY_WAKER], stdout=out)
+                time.sleep(1)
+                win = Window(waker, loop)
+                time.sleep(5)
+                a, b = win.stop()
+                share[reader] = round(a / (a + b), 3)
+            finally:
+                procs.stop()
+                os.close(r)
+                os.close(w)
+        scheduler.assert_healthy()
+    record_property("rt_task_share", share)
+    assert share["BK"] > 0.8 * share["none"], f"the BK client changed the RT task's share: {share}"
