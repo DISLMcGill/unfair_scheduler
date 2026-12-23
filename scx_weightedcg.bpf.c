@@ -155,6 +155,7 @@ struct cgv_node {
     struct bpf_rb_node	rb_node;
     __u64			cvtime;
     __u64			cgid;
+    __u32			gen;		// node_gen of the cgroup when it was created
 };
 
 struct cgrp_ctx {
@@ -176,6 +177,7 @@ struct cgrp_ctx {
 
 	/* NULL while the cgroup's node is on a cgv_tree. Freed with the cgroup. */
 	struct cgv_node __kptr *node;
+	u32 node_gen;		// bumped by cgroup_exit(), nodes of older generations are dropped
 };
 
 struct {
@@ -3806,6 +3808,8 @@ inline static void try_stash_node( u64 cgid, struct cgrp_ctx *cgc, struct bpf_rb
 
     __sync_val_compare_and_swap( &cgc->queued, 1, 0 );
 
+    /* it may replace the node of a cgroup_init() that just ran */
+    cgv_node->gen = READ_ONCE( cgc->node_gen );
     cgv_node = bpf_kptr_xchg(&cgc->node, cgv_node);
     log("\tdispatch: STASHING node for cgid %llu on cpu %d", cgc->rt_class, cgid, cpu );
 
@@ -3839,6 +3843,7 @@ static bool try_pick_next_cgroup(u64 *cgidp, struct bpf_rb_root *cgv_tree, s32 c
     struct cgv_node *cgv_node = NULL;
     struct cgroup *cgrp;
     u64 cgid;
+    u32 gen;
 
     bpf_spin_lock(&cgv_tree_lock);
 
@@ -3859,12 +3864,14 @@ static bool try_pick_next_cgroup(u64 *cgidp, struct bpf_rb_root *cgv_tree, s32 c
 
     cgv_node = container_of(rb_node, struct cgv_node, rb_node);
     cgid = cgv_node->cgid;
+    gen = cgv_node->gen;
     bpf_spin_unlock(&cgv_tree_lock);
 
     cgrp = bpf_cgroup_from_id(cgid);
 
     if (cgrp) cgc = bpf_cgrp_storage_get(&cgrp_ctx, cgrp, 0, 0);
-    if (!cgrp || !cgc) 
+    /* an old node: the cpu controller was off, the DSQ is gone or a new one */
+    if (!cgrp || !cgc || gen != READ_ONCE(cgc->node_gen))
     {
         stat_inc(STAT_PNC_GONE);
         log("\t\ttry_pick_next_cgroup: !cgrp || !cgc (is RT tree %d)", (&cgv_tree_rt == cgv_tree) ? 1 : 0, &cgv_tree_rt == cgv_tree);
@@ -4431,20 +4438,17 @@ int BPF_STRUCT_OPS_SLEEPABLE(cgroup_init, struct cgroup *cgrp,
 
     cgv_node->cgid = cgid;
     cgv_node->cvtime = cvtime_now;
+    cgv_node->gen = cgc->node_gen;
 
     log("\tcgroup_init: setting the stash to NON-NULL for cgroup %llu (weight=%llu)!!!", cgc->rt_class, cgid, args->weight);
 
+    /* the storage and its node survive when the cpu controller is switched off */
     cgv_node = bpf_kptr_xchg(&cgc->node, cgv_node);
-    if (cgv_node) {
-        scx_bpf_error("unexpected !NULL cgv_node stash");
-        ret = -EBUSY;
-        goto err_drop;
-    }
+    if (cgv_node)
+        bpf_obj_drop(cgv_node);
 
     return 0;
 
-err_drop:
-    bpf_obj_drop(cgv_node);
 err_destroy_dsq:
     scx_bpf_destroy_dsq(cgid);
     return ret;
@@ -4452,13 +4456,17 @@ err_destroy_dsq:
 
 void BPF_STRUCT_OPS(cgroup_exit, struct cgroup *cgrp)
 {
+    struct cgrp_ctx *cgc = bpf_cgrp_storage_get(&cgrp_ctx, cgrp, 0, 0);
     u64 cgid = cgrp->kn->id;
 
     /*
     * For now, there's no way find and remove the cgv_node if it's on the
     * cgv_tree. Let's drain them in the dispatch path as they get popped
     * off the front of the tree. A stashed node is freed with cgrp_ctx.
+    * The cgroup lives on if only its cpu controller is switched off.
     */
+    if (cgc)
+        __sync_fetch_and_add(&cgc->node_gen, 1);
     scx_bpf_destroy_dsq(cgid);
 }
 

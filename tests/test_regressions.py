@@ -32,6 +32,41 @@ def test_cgroup_churn(scheduler, layout):
             scheduler.assert_healthy(f"after {i + 1} cgroups")
 
 
+@pytest.mark.quick
+@pytest.mark.parametrize("load", ["idle", "busy", "starved"])
+def test_cpu_controller_toggle(scheduler, layout, load):
+    """The cpu controller of a living cgroup is switched off and on again, as
+    systemd does for the slices of a user who logs in. This ejected the
+    scheduler ("unexpected !NULL cgv_node stash")."""
+    top = layout.child("toggle")
+    cg = top.child("bk")
+    control = top.path / "cgroup.subtree_control"
+    procs, rt = Procs(), Procs()
+    try:
+        procs.start(cg, ["true"] if load == "idle" else BUSY, 2 * nproc())
+        if load == "idle":
+            for p in procs.procs:
+                p.wait()
+        if load == "starved":
+            rt.start(layout.hw, BUSY, nproc())
+        for i in range(50):
+            for state in ("-cpu", "+cpu"):
+                control.write_text(state)
+                time.sleep(0.01)
+                scheduler.assert_healthy(f"{state}, round {i + 1}")
+        rt.stop()
+        if load != "idle":
+            before = cg.usage_usec()
+            time.sleep(1)
+            used = (cg.usage_usec() - before) / 1e6
+            assert used > 0.5 * nproc(), f"the cgroup got {used:.2f} CPU-s in 1 s"
+        scheduler.assert_healthy()
+    finally:
+        rt.stop()
+        procs.stop()
+        top.remove()
+
+
 # membarrier(MEMBARRIER_CMD_GLOBAL) returns only after an RCU grace period (synchronize_rcu()).
 # A grace period ends only when the RCU kthreads have run, so the time of the call shows whether
 # kernel threads get CPU time under RT saturation.
