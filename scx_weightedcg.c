@@ -309,10 +309,6 @@ restart:
 	init_cpu_numa_nodes(skel);
 	skel->struct_ops.weightedcg_ops->flags |=
 		__COMPAT_ENUM_OR_ZERO("scx_ops_flags", "SCX_OPS_BUILTIN_IDLE_PER_NODE");
-#if WEIGHTED_FALLBACK_DSQ && PIN_TASKS && RT_ACTIVE_CHECK && !LOCK_HINTING && !DEBUG
-	skel->struct_ops.weightedcg_ops->flags |=
-		__COMPAT_ENUM_OR_ZERO("scx_ops_flags", "SCX_OPS_ALLOW_QUEUED_WAKEUP");
-#endif
 
 	skel->rodata->cgrp_slice_ns = __COMPAT_ENUM_OR_ZERO("scx_public_consts", "SCX_SLICE_DFL");
     skel->rodata->task_slice_ns = __COMPAT_ENUM_OR_ZERO("scx_public_consts", "SCX_SLICE_DFL");
