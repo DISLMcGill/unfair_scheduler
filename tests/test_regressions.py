@@ -348,3 +348,17 @@ def test_bk_client_does_not_slow_an_rt_task(scheduler, layout, record_property):
         scheduler.assert_healthy()
     record_property("rt_task_share", share)
     assert share["BK"] > 0.8 * share["none"], f"the BK client changed the RT task's share: {share}"
+
+
+@pytest.mark.quick
+def test_bk_tasks_use_all_cpus(scheduler, layout, record_property):
+    """One busy loop per CPU in one BK cgroup, no RT load. A CPU that looked for
+    work while another CPU had the cgroup off the tree went idle for good."""
+    with busy_loops(layout.bk, nproc()):
+        time.sleep(1)
+        w = Window(layout.bk)
+        time.sleep(5)
+        (bk,) = w.stop()
+    share = bk / (nproc() * w.elapsed)
+    record_property("bk_share", round(share, 3))
+    assert share > 0.9, f"the BK tasks got {share:.0%} of the CPUs"

@@ -3891,6 +3891,9 @@ inline static void try_stash_node( u64 cgid, struct cgrp_ctx *cgc, struct bpf_rb
     if ( cgv_node ) bpf_obj_drop( cgv_node );
 }
 
+/* nodes that a dispatch() has taken off the BK tree and not put back yet */
+static u32 bk_nodes_out;
+
 static bool try_pick_next_cgroup(u64 *cgidp, struct bpf_rb_root *cgv_tree, s32 cpu, struct cpu_ctx *cpuc)
 {
     struct bpf_rb_node *rb_node;
@@ -3904,8 +3907,13 @@ static bool try_pick_next_cgroup(u64 *cgidp, struct bpf_rb_root *cgv_tree, s32 c
 
     rb_node = bpf_rbtree_first(cgv_tree);
     if (!rb_node) {
+        bool out = bk_nodes_out;
+
         bpf_spin_unlock(&cgv_tree_lock);
         stat_inc(STAT_PNC_NO_CGRP);
+        /* its cgroup may have work: look again once this CPU is idle */
+        if (out)
+            scx_bpf_kick_cpu(cpu, SCX_KICK_IDLE);
         if ( cpu < NR_CPUS_LOG ) log("\t\ttry_pick_next_cgroup: no cgroup found (is RT tree %d)", (&cgv_tree_rt == cgv_tree) ? 1 : 0, &cgv_tree_rt == cgv_tree);
         return true;
     }
@@ -3920,6 +3928,7 @@ static bool try_pick_next_cgroup(u64 *cgidp, struct bpf_rb_root *cgv_tree, s32 c
     cgv_node = container_of(rb_node, struct cgv_node, rb_node);
     cgid = cgv_node->cgid;
     gen = cgv_node->gen;
+    __sync_fetch_and_add(&bk_nodes_out, 1);
     bpf_spin_unlock(&cgv_tree_lock);
 
     cgrp = bpf_cgroup_from_id(cgid);
@@ -3932,6 +3941,7 @@ static bool try_pick_next_cgroup(u64 *cgidp, struct bpf_rb_root *cgv_tree, s32 c
         log("\t\ttry_pick_next_cgroup: !cgrp || !cgc (is RT tree %d)", (&cgv_tree_rt == cgv_tree) ? 1 : 0, &cgv_tree_rt == cgv_tree);
 
         bpf_obj_drop( cgv_node );
+        __sync_fetch_and_sub(&bk_nodes_out, 1);
         if (cgrp) bpf_cgroup_release(cgrp);
 
         return true;
@@ -3947,6 +3957,7 @@ static bool try_pick_next_cgroup(u64 *cgidp, struct bpf_rb_root *cgv_tree, s32 c
     {
         bpf_spin_lock(&cgv_tree_lock);
         bpf_rbtree_add(cgv_tree, &cgv_node->rb_node, cgv_node_less);
+        __sync_fetch_and_sub(&bk_nodes_out, 1);
         bpf_spin_unlock(&cgv_tree_lock);
 
         bpf_cgroup_release(cgrp);
@@ -3962,6 +3973,7 @@ static bool try_pick_next_cgroup(u64 *cgidp, struct bpf_rb_root *cgv_tree, s32 c
 
         bpf_spin_lock(&cgv_tree_lock);
         bpf_rbtree_add(cgv_tree, &cgv_node->rb_node, cgv_node_less);
+        __sync_fetch_and_sub(&bk_nodes_out, 1);
         bpf_spin_unlock(&cgv_tree_lock);
 
         bpf_cgroup_release(cgrp);
@@ -3992,6 +4004,7 @@ static bool try_pick_next_cgroup(u64 *cgidp, struct bpf_rb_root *cgv_tree, s32 c
 
             log("\tdispatch: TRUE EMPTY for cgid %llu on cpu %d", cgc->rt_class, cgid, cpu );
             try_stash_node( cgid, cgc, cgv_tree, cgv_node, cpu );
+            __sync_fetch_and_sub(&bk_nodes_out, 1);
 
             bpf_cgroup_release(cgrp);
 
@@ -4006,6 +4019,7 @@ static bool try_pick_next_cgroup(u64 *cgidp, struct bpf_rb_root *cgv_tree, s32 c
         bpf_spin_lock(&cgv_tree_lock);
         cgv_node->cvtime += cgrp_slice_ns * HWEIGHT_ONE / (cgc->hweight ?: 1);
         bpf_rbtree_add(cgv_tree, &cgv_node->rb_node, cgv_node_less);
+        __sync_fetch_and_sub(&bk_nodes_out, 1);
         bpf_spin_unlock(&cgv_tree_lock);
         
         bpf_cgroup_release(cgrp);
@@ -4033,6 +4047,7 @@ static bool try_pick_next_cgroup(u64 *cgidp, struct bpf_rb_root *cgv_tree, s32 c
     cgrp_cap_budget(cgv_node, cgc); 
 
     bpf_rbtree_add(cgv_tree, &cgv_node->rb_node, cgv_node_less);
+    __sync_fetch_and_sub(&bk_nodes_out, 1);
 
     bpf_spin_unlock(&cgv_tree_lock);
 
