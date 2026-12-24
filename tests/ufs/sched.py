@@ -131,8 +131,8 @@ def parse_blocks(text: str):
 class Scheduler:
     """Runs the loader (scx_weightedcg) as a child of the test driver.
 
-    The loader is RT wherever it runs, so it keeps printing statistics
-    under RT saturation.
+    The loader is time-sensitive wherever it runs, so it keeps printing statistics
+    under time-sensitive saturation.
     """
 
     def __init__(self, artifacts: Path, args=(), repo: Path = REPO):
@@ -156,7 +156,7 @@ class Scheduler:
         self.artifacts.mkdir(parents=True, exist_ok=True)
         self.starts += 1
         self.kmsg = Kmsg()
-        # SIGINT when the driver dies: the scheduler is unloaded, BK runs again
+        # SIGINT when the driver dies: the scheduler is unloaded, background runs again
         deathsig = ["setpriv", "--pdeathsig", "INT", "--"] if shutil.which("setpriv") else []
         self.proc = subprocess.Popen(
             [*deathsig, str(self.binary), *self.args],

@@ -74,7 +74,7 @@ class Stats:
         self.idx = stat_indices(header)
 
     def read(self) -> dict:
-        """{"STAT_DIRECT_RT": 12, ...}"""
+        """{"STAT_DIRECT_SENS": 12, ...}"""
         tot = sum_percpu_dump(_bpftool("map", "dump", "id", str(find_map("stats"))))
         return {n: tot.get(i, 0) for n, i in self.idx.items()}
 
@@ -85,9 +85,9 @@ class Stats:
 
 def cpu_counters(ncpus: int) -> list:
     """The per-CPU task counters of the scheduler (struct cpu_ctx), one dict
-    per CPU, e.g. [{"rt_cnt": 0, "bk_cnt": 1, "bk_cnt_pending": 0, ...}].
-    rt_cnt counts the RT tasks queued for or running on that CPU; while it is
-    not 0, the CPU counts as an RT CPU and dispatches no BK task."""
+    per CPU, e.g. [{"sens_cnt": 0, "bg_cnt": 1, "bg_cnt_pending": 0, ...}].
+    sens_cnt counts the time-sensitive tasks queued for or running on that CPU; while it is
+    not 0, the CPU counts as a time-sensitive CPU and dispatches no background task."""
     rows = {}
     for e in _bpftool("map", "dump", "id", str(find_map("cpu_ctx"))):
         e = e.get("formatted", e)
@@ -97,66 +97,66 @@ def cpu_counters(ncpus: int) -> list:
 
 # the per-CPU counters that must be at rest when no task of the test is left;
 # pi_boost_cnt exists only in LOCK_HINTING builds
-COUNTERS = ("rt_cnt", "bk_cnt", "bk_cnt_pending", "pi_boost_cnt")
+COUNTERS = ("sens_cnt", "bg_cnt", "bg_cnt_pending", "pi_boost_cnt")
 
 
 def counter_leak(ncpus: int, reads: int = 10, interval: float = 0.1,
-                 rt_allowed: int = 1, bk_allowed: int = 0):
+                 sens_allowed: int = 1, bg_allowed: int = 0):
     """None if the per-CPU task counters are back at rest, else the last
     reading. At rest, no CPU is reserved for a boosted lock holder
-    (pi_boost_cnt), and at most RT_ALLOWED RT tasks and BK_ALLOWED BK tasks
+    (pi_boost_cnt), and at most SENS_ALLOWED time-sensitive tasks and BG_ALLOWED background tasks
     (running or holding a pending slot) are counted: bpftool reads the map as
     a running task of the driver's tier, so the driver allows one count in its
-    own tier (default: RT driver). BK_ALLOWED None ignores the BK counts, for
-    a check while BK tasks run. Tasks that run for a moment make single
+    own tier (default: time-sensitive driver). BG_ALLOWED None ignores the background counts, for
+    a check while background tasks run. Tasks that run for a moment make single
     readings noisy; a leaked count stays, so one clean reading out of READS is
     enough."""
     last = None
     for i in range(reads):
         rows = cpu_counters(ncpus)
         last = {k: [_val(r.get(k, 0)) for r in rows] for k in COUNTERS}
-        if (sum(last["rt_cnt"]) <= rt_allowed and sum(last["pi_boost_cnt"]) == 0
-                and (bk_allowed is None
-                     or sum(last["bk_cnt"]) + sum(last["bk_cnt_pending"]) <= bk_allowed)):
+        if (sum(last["sens_cnt"]) <= sens_allowed and sum(last["pi_boost_cnt"]) == 0
+                and (bg_allowed is None
+                     or sum(last["bg_cnt"]) + sum(last["bg_cnt_pending"]) <= bg_allowed)):
             return None
         if i + 1 < reads:
             time.sleep(interval)
     return last
 
 
-def driver_counter_leak(ncpus: int, rt_cg, bk_cg, check_bk: bool = True):
-    """counter_leak() as seen from a test driver in RT_CG: the driver and its
-    bpftool are RT tasks there and may both be counted. If the counters are
-    not at rest, read again with the driver in BK_CG, where no RT count may be
-    left and bpftool is the one BK task allowed. Not if every CPU counts an RT
-    task: no CPU would run the driver as a BK task again.
+def driver_counter_leak(ncpus: int, sens_cg, bg_cg, check_bg: bool = True):
+    """counter_leak() as seen from a test driver in SENS_CG: the driver and its
+    bpftool are time-sensitive tasks there and may both be counted. If the counters are
+    not at rest, read again with the driver in BG_CG, where no time-sensitive count may be
+    left and bpftool is the one background task allowed. Not if every CPU counts a time-sensitive
+    task: no CPU would run the driver as a background task again.
 
     Returns (leak, first): LEAK is None if the counters are at rest (from the
     first or the second reading), else the second reading with the first one
     and the runnable threads added; FIRST is the first reading if a second one
-    was needed, else None. CHECK_BK False checks only the RT counts, for a
-    check while BK tasks run."""
-    first = counter_leak(ncpus, bk_allowed=0 if check_bk else None)
+    was needed, else None. CHECK_BG False checks only the time-sensitive counts, for a
+    check while background tasks run."""
+    first = counter_leak(ncpus, bg_allowed=0 if check_bg else None)
     if first is None:
         return None, None
     first["runnable (pid, cpu, comm)"] = runnable_tasks()
-    if min(first["rt_cnt"]) > 0:
+    if min(first["sens_cnt"]) > 0:
         return first, first
-    bk_cg.add(os.getpid())
+    bg_cg.add(os.getpid())
     try:
         time.sleep(0.2)  # the move takes effect once the driver sleeps (self-demotion)
-        again = counter_leak(ncpus, reads=5, rt_allowed=0, bk_allowed=1 if check_bk else None)
+        again = counter_leak(ncpus, reads=5, sens_allowed=0, bg_allowed=1 if check_bg else None)
     finally:
-        rt_cg.add(os.getpid())
+        sens_cg.add(os.getpid())
     if again is not None:
-        again["first reading (driver RT)"] = {k: first[k] for k in COUNTERS}
+        again["first reading (driver time-sensitive)"] = {k: first[k] for k in COUNTERS}
         again["runnable (pid, cpu, comm)"] = first["runnable (pid, cpu, comm)"]
     return again, first
 
 
 def runnable_tasks() -> list:
     """(pid, cpu, comm) of every thread in state R, from /proc, to tell a
-    leaked count from an RT task that really is queued or running."""
+    leaked count from a time-sensitive task that really is queued or running."""
     out = []
     for task in Path("/proc").glob("[0-9]*/task/[0-9]*/stat"):
         try:

@@ -30,11 +30,12 @@ def test_load_unload(scheduler):
 
 
 def test_restart_under_load(scheduler, layout):
-    """Load and unload repeatedly while RT and BK tasks run: init_task/exit_task,
-    cgroup_init/exit for existing cgroups, and the re-pinning of the hint maps."""
-    # BK first: `with` exits in reverse order, so the RT loops stop first and
-    # the BK loops can run to exit (Procs.stop).
-    with busy_loops(layout.bk, nproc()), busy_loops(layout.hw, nproc()):
+    """Load and unload repeatedly while time-sensitive and background tasks run:
+    init_task/exit_task, cgroup_init/exit for existing cgroups, and the re-pinning of the hint
+    maps."""
+    # background first: `with` exits in reverse order, so the time-sensitive loops stop first and
+    # the background loops can run to exit (Procs.stop).
+    with busy_loops(layout.bg, nproc()), busy_loops(layout.hw, nproc()):
         for i in range(5):
             time.sleep(2)
             scheduler.assert_healthy(f"in cycle {i}")
@@ -43,12 +44,12 @@ def test_restart_under_load(scheduler, layout):
         scheduler.assert_healthy()
 
 
-@pytest.mark.xfail(reason="a BK task starved inside an RCU read-side section can stall RCU", strict=False)
+@pytest.mark.xfail(reason="a background task starved inside an RCU read-side section can stall RCU", strict=False)
 def test_stress_ng_mix(scheduler, layout, artifacts):
     """stress-ng (CPU and fork workers, and one worker that keeps changing its
     affinity) in both tiers for 31 s, modeled on the upstream scx CI load."""
     require("stress-ng")
-    procs = [stress_ng(layout.hw, 31), stress_ng(layout.bk, 31)]
+    procs = [stress_ng(layout.hw, 31), stress_ng(layout.bg, 31)]
     for i, p in enumerate(procs):
         out, _ = p.communicate(timeout=120)
         (artifacts / f"stress-ng-{i}.log").write_bytes(out)

@@ -42,6 +42,6 @@ def test_guard_setting(scheduler, layout, guard_ms):
     value given."""
     scheduler.counters()
     assert f"starve_guard={guard_ms}ms" in scheduler.out.text()
-    with busy_loops(layout.bk, nproc()), busy_loops(layout.hw, nproc()):
+    with busy_loops(layout.bg, nproc()), busy_loops(layout.hw, nproc()):
         time.sleep(4)
         scheduler.assert_healthy()

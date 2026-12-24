@@ -25,14 +25,14 @@ def env_int(name, default):
     return int(os.environ.get(name, default))
 
 
-# An RCU grace period under RT saturation on every CPU: measured 0.04-0.08 s in a VM.
+# An RCU grace period under time-sensitive saturation on every CPU: measured 0.04-0.08 s in a VM.
 KTHREAD_WAIT_S = 2.0 if VM else 1.0
 
-# Seconds of RT saturation; > 30 s is needed to hit the kernel's watchdog limit.
+# Seconds of time-sensitive saturation; > 30 s is needed to hit the kernel's watchdog limit.
 SATURATION_S = env_int("UFS_SATURATION_S", 45)
 GUARD_DUR_S = env_int("UFS_GUARD_DUR_S", 120)
 
-# A starved BK task that is only touched by the guard: measured 134-254 us
+# A starved background task that is only touched by the guard: measured 134-254 us
 # in total over 120 s (12-13 touches of ~20 us) with a 1 s guard period.
 STARVED_CPU_US = 5_000 if VM else 2_000
 

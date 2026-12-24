@@ -39,22 +39,22 @@ def test_cpu_controller_toggle(scheduler, layout, load):
     systemd does for the slices of a user who logs in. This ejected the
     scheduler ("unexpected !NULL cgv_node stash")."""
     top = layout.child("toggle")
-    cg = top.child("bk")
+    cg = top.child("bg")
     control = top.path / "cgroup.subtree_control"
-    procs, rt = Procs(), Procs()
+    procs, sens = Procs(), Procs()
     try:
         procs.start(cg, ["true"] if load == "idle" else BUSY, 2 * nproc())
         if load == "idle":
             for p in procs.procs:
                 p.wait()
         if load == "starved":
-            rt.start(layout.hw, BUSY, nproc())
+            sens.start(layout.hw, BUSY, nproc())
         for i in range(50):
             for state in ("-cpu", "+cpu"):
                 control.write_text(state)
                 time.sleep(0.01)
                 scheduler.assert_healthy(f"{state}, round {i + 1}")
-        rt.stop()
+        sens.stop()
         if load != "idle":
             before = cg.usage_usec()
             time.sleep(1)
@@ -62,22 +62,22 @@ def test_cpu_controller_toggle(scheduler, layout, load):
             assert used > 0.5 * nproc(), f"the cgroup got {used:.2f} CPU-s in 1 s"
         scheduler.assert_healthy()
     finally:
-        rt.stop()
+        sens.stop()
         procs.stop()
         top.remove()
 
 
 # membarrier(MEMBARRIER_CMD_GLOBAL) returns only after an RCU grace period (synchronize_rcu()).
 # A grace period ends only when the RCU kthreads have run, so the time of the call shows whether
-# kernel threads get CPU time under RT saturation.
+# kernel threads get CPU time under time-sensitive saturation.
 SYS_MEMBARRIER = {"x86_64": 324, "aarch64": 283}
 MEMBARRIER_CMD_QUERY, MEMBARRIER_CMD_GLOBAL = 0, 1
 
 
 @pytest.mark.quick
-def test_kthreads_run_under_rt_saturation(scheduler, layout, record_property):
-    """An RCU grace period, which needs the RCU kthreads, ends while RT busy
-    loops saturate every CPU. With kernel threads in the BK tier, it waited for
+def test_kthreads_run_under_sens_saturation(scheduler, layout, record_property):
+    """An RCU grace period, which needs the RCU kthreads, ends while time-sensitive busy
+    loops saturate every CPU. With kernel threads in the background tier, it waited for
     the end of the saturation; after 21 s RCU reported a stall."""
     nr = SYS_MEMBARRIER.get(platform.machine())
     if nr is None:
@@ -100,35 +100,35 @@ def test_kthreads_run_under_rt_saturation(scheduler, layout, record_property):
         ok = done.wait(limits.KTHREAD_WAIT_S)
         waited = time.monotonic() - t0
     record_property("grace_period_s", round(waited, 3))
-    assert ok, f"no RCU grace period in {waited:.1f}s of RT saturation: kernel threads starve"
+    assert ok, f"no RCU grace period in {waited:.1f}s of time-sensitive saturation: kernel threads starve"
 
 
 @pytest.mark.long
-def test_rt_saturation_beyond_watchdog(scheduler, layout):
-    """RT busy loops on every CPU for longer than the kernel's 30 s limit.
+def test_sens_saturation_beyond_watchdog(scheduler, layout):
+    """Time-sensitive busy loops on every CPU for longer than the kernel's 30 s limit.
     Kernel threads (sched_ext watchdog worker, RCU) must keep running, and
-    starved BK tasks must be touched in time."""
+    starved background tasks must be touched in time."""
     with busy_loops(layout.hw, nproc()):
         end = time.monotonic() + limits.SATURATION_S
         while time.monotonic() < end:
             time.sleep(1)
-            scheduler.assert_healthy("during RT saturation")
+            scheduler.assert_healthy("during time-sensitive saturation")
 
 
 @pytest.mark.long
 def test_starvation_guard(scheduler, layout, record_property):
-    """RT busy loops saturate all CPUs for UFS_GUARD_DUR_S (default 120 s),
+    """Time-sensitive busy loops saturate all CPUs for UFS_GUARD_DUR_S (default 120 s),
     far beyond the kernel's 30 s limit. The scheduler is not ejected, and a
-    starved BK busy loop is touched but gets no real CPU time."""
+    starved background busy loop is touched but gets no real CPU time."""
     dur = limits.GUARD_DUR_S
-    bk_loop, rt = Procs(), Procs()
+    bg_loop, sens = Procs(), Procs()
     try:
-        bk_loop.start(layout.bk, BUSY)
-        bk_loop.wait_in(layout.bk)
-        pid = bk_loop.pids[0]
+        bg_loop.start(layout.bg, BUSY)
+        bg_loop.wait_in(layout.bg)
+        pid = bg_loop.pids[0]
         guard0 = scheduler.counters()["STARVE"]
 
-        rt.start(layout.hw, busy(dur + 300), nproc())
+        sens.start(layout.hw, busy(dur + 300), nproc())
         t_start = time.monotonic()
         time.sleep(1)
         before = SchedStat.of(pid)
@@ -137,22 +137,23 @@ def test_starvation_guard(scheduler, layout, record_property):
             scheduler.assert_healthy(f"{time.monotonic() - t_start:.0f}s into the saturation")
         after = SchedStat.of(pid)
         guard1 = scheduler.counters()["STARVE"]
-        rt.stop()
+        sens.stop()
 
         touches = guard1["touch"] - guard0["touch"]
         record_property("touches", touches)
         d = after - before
-        record_property("BK loop during saturation", str(d))
-        assert d.cpu_ns / 1000 < limits.STARVED_CPU_US, f"the BK loop ran during RT saturation: {d}"
+        record_property("background loop during saturation", str(d))
+        assert d.cpu_ns / 1000 < limits.STARVED_CPU_US, f"the background loop ran during time-sensitive saturation: {d}"
         assert touches > 0, "the starvation guard touched no task"
     finally:
-        rt.stop()
-        bk_loop.stop()
+        sens.stop()
+        bg_loop.stop()
 
 
 @pytest.mark.long
 def test_loader_reports_under_saturation(scheduler, layout):
-    """The loader is RT, so its statistics keep coming under RT saturation."""
+    """The loader is time-sensitive, so its statistics keep coming under time-sensitive
+    saturation."""
     dur = 20
     with busy_loops(layout.hw, nproc()):
         t0 = time.monotonic()
@@ -163,9 +164,9 @@ def test_loader_reports_under_saturation(scheduler, layout):
 
 
 @pytest.mark.quick
-def test_mixed_masks_in_one_rt_cgroup(scheduler, layout, record_property):
-    """Two processes per CPU in one RT cgroup keep switching between different
-    CPU masks (single CPUs, pairs, all) for 20 s, and sleep now and then. RT
+def test_mixed_masks_in_one_sens_cgroup(scheduler, layout, record_property):
+    """Two processes per CPU in one time-sensitive cgroup keep switching between different
+    CPU masks (single CPUs, pairs, all) for 20 s, and sleep now and then. time-sensitive
     placement must pick a CPU from each task's own mask. When it used one mask
     per cgroup, copied from whichever task of the cgroup ran last, the kernel
     ejected the scheduler ("SCX_DSQ_LOCAL[_ON] target CPU not allowed")."""
@@ -184,11 +185,11 @@ def test_mixed_masks_in_one_rt_cgroup(scheduler, layout, record_property):
 
 
 @pytest.mark.quick
-def test_stress_ng_in_rt(scheduler, layout, artifacts):
-    """The same with stress-ng in the RT tier only, for 20 s: CPU and fork
+def test_stress_ng_in_sens(scheduler, layout, artifacts):
+    """The same with stress-ng in the time-sensitive tier only, for 20 s: CPU and fork
     workers, and one worker that changes its own affinity as fast as it can.
     With one mask per cgroup, the kernel ejected the scheduler in 5 of 6 runs.
-    It also left hundreds of RT counts per CPU behind, which the counter
+    It also left hundreds of time-sensitive counts per CPU behind, which the counter
     check after the test catches."""
     require("stress-ng")
     if nproc() < 2:
@@ -200,63 +201,64 @@ def test_stress_ng_in_rt(scheduler, layout, artifacts):
 
 
 @pytest.mark.quick
-def test_lone_bk_task_gets_a_cpu(scheduler, layout, record_property):
-    """A CPU-bound BK task alone on an idle machine gets a whole CPU. Unfixed,
+def test_lone_bg_task_gets_a_cpu(scheduler, layout, record_property):
+    """A CPU-bound background task alone on an idle machine gets a whole CPU. Unfixed,
     its CPU went idle at every slice end (SCX_ENQ_LAST, no kick) and the task
     waited for an unrelated wakeup: about 0.4 of a CPU."""
-    with busy_loops(layout.bk, 1):
+    with busy_loops(layout.bg, 1):
         time.sleep(1)
-        w = Window(layout.bk)
+        w = Window(layout.bg)
         time.sleep(5)
-        (bk,) = w.stop()
-    share = bk / w.elapsed
-    record_property("bk_share", round(share, 3))
-    assert share >= (0.85 if limits.VM else 0.95), f"a lone BK task got {share:.2f} of a CPU"
+        (bg,) = w.stop()
+    share = bg / w.elapsed
+    record_property("bg_share", round(share, 3))
+    assert share >= (0.85 if limits.VM else 0.95), f"a lone background task got {share:.2f} of a CPU"
 
 
 @pytest.mark.quick
-def test_rt_loops_cover_all_cpus(scheduler, layout, record_property):
-    """One RT busy loop per CPU, started and stopped in 8 rounds next to one
-    BK busy loop per CPU: in every round, each CPU must get an RT loop, so BK
-    gets no CPU. RT tasks are assigned to the CPU with the fewest assigned RT
-    tasks, sleeping ones included, so two loops can get the same CPU."""
+def test_sens_loops_cover_all_cpus(scheduler, layout, record_property):
+    """One time-sensitive busy loop per CPU, started and stopped in 8 rounds next to one
+    Background busy loop per CPU: in every round, each CPU must get a time-sensitive loop, so
+    background gets no CPU. time-sensitive tasks are assigned to the CPU with the fewest
+    assigned time-sensitive tasks, sleeping ones included, so two loops can get the same
+    CPU."""
     rounds = []
-    with busy_loops(layout.bk, nproc()):
+    with busy_loops(layout.bg, nproc()):
         for _ in range(8):
-            with busy_loops(layout.hw, nproc()) as rt:
+            with busy_loops(layout.hw, nproc()) as sens:
                 time.sleep(0.5)
-                w = Window(layout.bk, layout.hw)
+                w = Window(layout.bg, layout.hw)
                 time.sleep(1.5)
-                bk_s, _ = w.stop()
-                rounds.append((round(bk_s / w.elapsed, 3), sorted(last_cpu(p) for p in rt.pids)))
+                bg_s, _ = w.stop()
+                rounds.append((round(bg_s / w.elapsed, 3), sorted(last_cpu(p) for p in sens.pids)))
         scheduler.assert_healthy()
-    record_property("bk_cpus_and_rt_loop_cpus", rounds)
+    record_property("bg_cpus_and_sens_loop_cpus", rounds)
     bad = [r for r in rounds if r[0] > 0.1]
-    assert not bad, f"{len(bad)} of {len(rounds)} rounds left CPU time to BK under RT saturation: {bad}"
+    assert not bad, f"{len(bad)} of {len(rounds)} rounds left CPU time to background under time-sensitive saturation: {bad}"
 
 
-SHORT_RT = "import time\nwhile True:\n time.sleep(0.005)\n t = time.perf_counter()\n while time.perf_counter() - t < 0.0005: pass"
+SHORT_SENS = "import time\nwhile True:\n time.sleep(0.005)\n t = time.perf_counter()\n while time.perf_counter() - t < 0.0005: pass"
 
 
 @pytest.mark.quick
-def test_moved_rt_loop_does_not_let_bk_run(scheduler, layout, record_property):
-    """One RT busy loop per CPU, started and stopped in 8 rounds, next to RT
+def test_moved_sens_loop_does_not_let_bg_run(scheduler, layout, record_property):
+    """One time-sensitive busy loop per CPU, started and stopped in 8 rounds, next to time-sensitive
     tasks that wake all the time. If two loops were assigned to one CPU, one
-    moves. BK must not run where it was preempted, nor where it left."""
+    moves. Background must not run where it was preempted, nor where it left."""
     rounds = []
-    with busy_loops(layout.bk, 1) as bk, busy_loops(layout.hw, 3, ["python3", "-c", SHORT_RT]):
+    with busy_loops(layout.bg, 1) as bg, busy_loops(layout.hw, 3, ["python3", "-c", SHORT_SENS]):
         for _ in range(8):
             with busy_loops(layout.hw, nproc()):
                 time.sleep(0.5)
-                before = SchedStat.of(bk.pids[0])
+                before = SchedStat.of(bg.pids[0])
                 time.sleep(1.5)
-                rounds.append(round((SchedStat.of(bk.pids[0]) - before).cpu_ns / 1e6, 1))
+                rounds.append(round((SchedStat.of(bg.pids[0]) - before).cpu_ns / 1e6, 1))
         scheduler.assert_healthy()
-    record_property("bk_ms_per_round", rounds)
-    assert max(rounds) < 30, f"the BK loop ran during RT saturation, ms per 1.5 s round: {rounds}"
+    record_property("bg_ms_per_round", rounds)
+    assert max(rounds) < 30, f"the background loop ran during time-sensitive saturation, ms per 1.5 s round: {rounds}"
 
 
-LOCKING_RT = """
+LOCKING_SENS = """
 import fcntl, random, sys, time
 end = time.perf_counter() + float(sys.argv[1])
 locks = [open(f, "w") for f in sys.argv[2:]]
@@ -279,23 +281,23 @@ print(worst)
 
 
 @pytest.mark.quick
-def test_no_cpu_sleeps_with_a_queued_rt_task(scheduler, layout, record_property, tmp_path):
-    """Short RT tasks of two weights, twice as many as CPUs, share 4 locks. If
+def test_no_cpu_sleeps_with_a_queued_sens_task(scheduler, layout, record_property, tmp_path):
+    """Short time-sensitive tasks of two weights, twice as many as CPUs, share 4 locks. If
     a preempted task leaves a CPU that dispatch() gave back to it, that CPU
-    sleeps with an RT task in its queue, and the others wait for its lock."""
+    sleeps with a time-sensitive task in its queue, and the others wait for its lock."""
     files = [str(tmp_path / f"lock{i}") for i in range(4)]
-    rt = Procs()
+    sens = Procs()
     try:
-        with busy_loops(layout.bk, nproc()):
+        with busy_loops(layout.bg, nproc()):
             for name, weight in (("hw_a", 100), ("hw_b", 67)):
-                rt.start(layout.child(name, weight=weight), ["python3", "-c", LOCKING_RT, "15", *files], nproc(),
+                sens.start(layout.child(name, weight=weight), ["python3", "-c", LOCKING_SENS, "15", *files], nproc(),
                          stdout=subprocess.PIPE, text=True)
-            worst = max(float(p.communicate(timeout=60)[0]) for p in rt.procs)
+            worst = max(float(p.communicate(timeout=60)[0]) for p in sens.procs)
         scheduler.assert_healthy()
     finally:
-        rt.stop()
+        sens.stop()
     record_property("longest_round_ms", round(1000 * worst))
-    assert worst < 0.1, f"an RT task waited {worst:.2f} s"
+    assert worst < 0.1, f"a time-sensitive task waited {worst:.2f} s"
 
 
 BURSTY_WAKER = """
@@ -315,10 +317,10 @@ while os.read(0, 1):
 
 
 @pytest.mark.quick
-def test_bk_client_does_not_slow_an_rt_task(scheduler, layout, record_property):
-    """An RT task shares a CPU with an RT busy loop of another cgroup. It wakes
-    a BK client on another CPU right before it sleeps, as a database backend
-    does. The client's cgroup must not change the RT task's share."""
+def test_bg_client_does_not_slow_an_sens_task(scheduler, layout, record_property):
+    """A time-sensitive task shares a CPU with a time-sensitive busy loop of another cgroup. It
+    wakes a background client on another CPU right before it sleeps, as a database backend
+    does. The client's cgroup must not change the time-sensitive task's share."""
     if nproc() < 2:
         skip("needs 2 CPUs")
     waker = layout.child("hw_waker", weight=100, cpus="1")
@@ -326,11 +328,11 @@ def test_bk_client_does_not_slow_an_rt_task(scheduler, layout, record_property):
     client = layout.child("client", weight=10000, cpus="0")
     share = {}
     with busy_loops(loop, 1):
-        for reader in ("none", "BK"):
+        for reader in ("none", "background"):
             r, w = os.pipe()
             procs = Procs()
             try:
-                if reader == "BK":
+                if reader == "background":
                     procs.start(client, ["python3", "-c", CLIENT], stdin=r)
                     out = w
                 else:
@@ -346,19 +348,19 @@ def test_bk_client_does_not_slow_an_rt_task(scheduler, layout, record_property):
                 os.close(r)
                 os.close(w)
         scheduler.assert_healthy()
-    record_property("rt_task_share", share)
-    assert share["BK"] > 0.8 * share["none"], f"the BK client changed the RT task's share: {share}"
+    record_property("sens_task_share", share)
+    assert share["background"] > 0.8 * share["none"], f"the background client changed the time-sensitive task's share: {share}"
 
 
 @pytest.mark.quick
-def test_bk_tasks_use_all_cpus(scheduler, layout, record_property):
-    """One busy loop per CPU in one BK cgroup, no RT load. A CPU that looked for
+def test_bg_tasks_use_all_cpus(scheduler, layout, record_property):
+    """One busy loop per CPU in one background cgroup, no time-sensitive load. A CPU that looked for
     work while another CPU had the cgroup off the tree went idle for good."""
-    with busy_loops(layout.bk, nproc()):
+    with busy_loops(layout.bg, nproc()):
         time.sleep(1)
-        w = Window(layout.bk)
+        w = Window(layout.bg)
         time.sleep(5)
-        (bk,) = w.stop()
-    share = bk / (nproc() * w.elapsed)
-    record_property("bk_share", round(share, 3))
-    assert share > 0.9, f"the BK tasks got {share:.0%} of the CPUs"
+        (bg,) = w.stop()
+    share = bg / (nproc() * w.elapsed)
+    record_property("bg_share", round(share, 3))
+    assert share > 0.9, f"the background tasks got {share:.0%} of the CPUs"

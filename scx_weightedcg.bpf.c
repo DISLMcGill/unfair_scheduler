@@ -43,21 +43,21 @@ static __always_inline bool ufs_dsq_move_to_local(u64 dsq_id)
     return scx_bpf_dsq_move_to_local___ufs_v1(dsq_id);
 }
 
-#if RT_VTIME
-/* RT tasks waiting for a CPU that runs RT tasks, in vtime order: one DSQ per CPU */
-#define RT_DSQ_BASE	(1ULL << 56)
-#define RT_STEAL_NS	(100ULL * 1000 * 1000)	/* longest wait for the CPU of a boosted holder */
-#define RT_CHARGE_MIN	4	/* weight factors are capped to 1/RT_CHARGE_MIN..RT_CHARGE_MAX: */
-#define RT_CHARGE_MAX	64	/* a ratio of 256 bounds the wait */
+#if SENS_VTIME
+/* time-sensitive tasks waiting for a CPU that runs time-sensitive tasks, in vtime order: one DSQ per CPU */
+#define SENS_DSQ_BASE	(1ULL << 56)
+#define SENS_STEAL_NS	(100ULL * 1000 * 1000)	/* longest wait for the CPU of a boosted holder */
+#define SENS_CHARGE_MIN	4	/* weight factors are capped to 1/SENS_CHARGE_MIN..SENS_CHARGE_MAX: */
+#define SENS_CHARGE_MAX	64	/* a ratio of 256 bounds the wait */
 
-static __always_inline u64 rt_dsq(u32 cpu)
+static __always_inline u64 sens_dsq(u32 cpu)
 {
-    return RT_DSQ_BASE | cpu;
+    return SENS_DSQ_BASE | cpu;
 }
 
-static __always_inline bool is_rt_dsq(u64 dsq_id)
+static __always_inline bool is_sens_dsq(u64 dsq_id)
 {
-    return (dsq_id & ~(u64)(MAX_CPUS - 1)) == RT_DSQ_BASE;
+    return (dsq_id & ~(u64)(MAX_CPUS - 1)) == SENS_DSQ_BASE;
 }
 
 /* not in older kernels */
@@ -65,8 +65,8 @@ void scx_bpf_dsq_reenq___ufs(u64 dsq_id, u64 reenq_flags) __ksym __weak;
 #endif
 
 const u32 NR_CPUS_LOG = 96;
-#if RT_ACTIVE_CHECK
-const u64 BK_ACTIVE_SLICE_NS = 20000ULL;
+#if SENS_ACTIVE_CHECK
+const u64 BG_ACTIVE_SLICE_NS = 20000ULL;
 #endif
 u64 cvtime_now;
 #if WEIGHTED_FALLBACK_DSQ
@@ -76,7 +76,7 @@ u64 fallback_vtime_now;
 /* Assignment counts describe contention only in pinned mode. Preserve
  * the independent boost policy when lock hints are enabled. */
 #define SHARED_FOREGROUND (PIN_TASKS && !LOCK_HINTING)
-#define LOCAL_PARTITIONS (WEIGHTED_FALLBACK_DSQ && PIN_TASKS && RT_ACTIVE_CHECK && !LOCK_HINTING && !DEBUG)
+#define LOCAL_PARTITIONS (WEIGHTED_FALLBACK_DSQ && PIN_TASKS && SENS_ACTIVE_CHECK && !LOCK_HINTING && !DEBUG)
 
 UEI_DEFINE(uei);
 
@@ -107,38 +107,38 @@ static void stat_inc(enum stat_idx idx)
 }
 
 struct cpu_ctx {
-    u64			cur_bk_cgid;
-    u64			cur_bk_at;
+    u64			cur_bg_cgid;
+    u64			cur_bg_at;
 
 #if LOCAL_PARTITIONS
     u32         fallback_round;
 #endif
-    u64         rt_cnt;
-    u32         rt_bound_pid;   /* the last CPU-bound RT task enqueued again here, and when */
-    u64         rt_bound_at;
+    u64         sens_cnt;
+    u32         sens_bound_pid; /* the last CPU-bound time-sensitive task enqueued again here, and when */
+    u64         sens_bound_at;
 #if LOCK_HINTING
     u64         pi_boost_cnt;
 #endif
-    u64         bk_cnt;
-    u64         bk_cnt_pending;
+    u64         bg_cnt;
+    u64         bg_cnt_pending;
 
-    u64 rt_vtime_now;   // RT vtime clock: vtime of the RT task that last started here
-#if RT_VTIME
-    /* the running RT task, for wakeup preemption (rt_vtime_behind()); rt_run_t0 0: none */
-    u64 rt_run_t0;      // when it started (bpf_ktime_get_ns())
-    u64 rt_run_v0;      // its vtime then
-    u32 rt_run_w;       // its weight and RT cgroup hweight (rt_charge())
-    u32 rt_run_hw;
+    u64 sens_vtime_now; // vtime clock: vtime of the time-sensitive task that last started here
+#if SENS_VTIME
+    /* the running time-sensitive task, for wakeup preemption (sens_vtime_behind()); sens_run_t0 0: none */
+    u64 sens_run_t0;    // when it started (bpf_ktime_get_ns())
+    u64 sens_run_v0;    // its vtime then
+    u32 sens_run_w;     // its weight and time-sensitive cgroup hweight (sens_charge())
+    u32 sens_run_hw;
 #endif
 
-    u32 rt_claim_pid;  // 0 = free, else pid that reserved this cpu for RT
-    u64 rt_assigned_cnt; // stable RT task assignments targeting this CPU
+    u32 sens_claim_pid; // 0 = free, else pid that reserved this cpu for time-sensitive
+    u64 sens_assigned_cnt; // stable time-sensitive task assignments targeting this CPU
     u32 released;       // a higher sched class has the CPU (cpu_release)
 
-    /* starvation guard: BK tasks inserted into this CPU's local DSQ */
-    u32 bk_local_nr;    // BK tasks queued in the local DSQ by select_cpu()
-    u64 bk_local_since; // since when the oldest of them waits (ns)
-    u32 guard_no_head;  // RT tasks must not jump ahead of them (SCX_ENQ_HEAD)
+    /* starvation guard: background tasks inserted into this CPU's local DSQ */
+    u32 bg_local_nr;    // background tasks queued in the local DSQ by select_cpu()
+    u64 bg_local_since; // since when the oldest of them waits (ns)
+    u32 guard_no_head;  // time-sensitive tasks must not jump ahead of them (SCX_ENQ_HEAD)
 
 #if DEBUG
     u64  first_move_ts;         // when we successfully moved that DSQ to local
@@ -167,13 +167,13 @@ struct cgrp_ctx {
 	u32			hweight;
 	u32			nr_fallback;	// runnable tasks using weighted fallback
 	u64			child_weight_sum;
-	u64			rt_weight_sum;	// child_weight_sum of its RT cgroups only
-	u32			rt_hweight;	// share among the RT cgroups, for the RT charge
+	u64			sens_weight_sum;	// child_weight_sum of its time-sensitive cgroups only
+	u32			sens_hweight;	// share among the time-sensitive cgroups, for the time-sensitive charge
 	u64			hweight_gen;
 	s64			cvtime_delta;
 	u64			tvtime_now;
 
-	u8  rt_class;    		// 1=RT, 0=BK
+	u8  sens_class;    		// 1 = time-sensitive, 0 = background
 	u64 enq_count;        	// monotonic, bumps on every enqueue intent
 
 	/* NULL while the cgroup's node is on a cgv_tree. Freed with the cgroup. */
@@ -189,8 +189,8 @@ struct {
 } cgrp_ctx SEC(".maps");
 
 private(CGV_TREE) struct bpf_spin_lock cgv_tree_lock;
-private(CGV_TREE) struct bpf_rb_root cgv_tree_bk __contains(cgv_node, rb_node);
-private(CGV_TREE) struct bpf_rb_root cgv_tree_rt __contains(cgv_node, rb_node);
+private(CGV_TREE) struct bpf_rb_root cgv_tree_bg __contains(cgv_node, rb_node);
+private(CGV_TREE) struct bpf_rb_root cgv_tree_sens __contains(cgv_node, rb_node);
 
 
 struct task_ctx {
@@ -199,9 +199,9 @@ struct task_ctx {
     
     u32     sel_cls;
     u32     sel_cpu;
-    u32     rt_cpu;         // stable CPU assigned to this RT task
+    u32     sens_cpu;       // stable CPU assigned to this time-sensitive task
 
-    /* which per-CPU counter (rt_cnt/bk_cnt of which CPU) this task added its 1 to; per task, as only
+    /* which per-CPU counter (sens_cnt/bg_cnt of which CPU) this task added its 1 to; per task, as only
      * the task knows that. One word (cnt_pack() or CNT_NONE): the 1 is removed from that same counter,
      * and the lock-hint boost can switch it atomically */
     u32     cnt_at;
@@ -211,23 +211,23 @@ struct task_ctx {
 
 #if LOCK_HINTING
     u32     pi_boosted_cpu; // CPU temporarily reserved for PI boost
-    u32     pi_waiter_cnt;  // RT waiters currently boosting this task
+    u32     pi_waiter_cnt;  // time-sensitive waiters currently boosting this task
 
     u64     current_cgid;
 #endif
 
-    u8      cgrp_rt_class;  // base class from cgroup membership
-    u8      rt_class;       // effective class, including PI promotion
+    u8      cgrp_sens_class; // base class from cgroup membership
+    u8      sens_class;     // effective class, including PI promotion
 
-    /* self-demotion: RT until the task's own cgroup write has returned */
+    /* self-demotion: time-sensitive until the task's own cgroup write has returned */
     u8      cgmove_hold;    // CGMOVE_HELD or CGMOVE_RELEASED, 0 = none
     u64     cgmove_hold_at; // when the hold was taken
 
     /* starvation guard */
     u8      starve_touch;   // moved by the guard: preempt as soon as it runs
-    u8      bk_local;       // queued in a local DSQ by select_cpu()
-    u32     starve_cpu;     // CPU whose pending BK slot the guard took
-    u32     bk_local_cpu;   // CPU whose local DSQ holds the task
+    u8      bg_local;       // queued in a local DSQ by select_cpu()
+    u32     starve_cpu;     // CPU whose pending background slot the guard took
+    u32     bg_local_cpu;   // CPU whose local DSQ holds the task
 
 #if WEIGHTED_FALLBACK_DSQ
     /* Keep the fallback flags together before the aligned counters. */
@@ -242,23 +242,23 @@ struct task_ctx {
     u64 run_start_exec_ns;
 #endif
 
-#if RT_VTIME
-    u32 rt_hweight;     // hweight of its RT cgroup at the last charge, 0 = none
-    u32 rt_vtime_cpu;   // CPU whose RT vtime clock dsq_vtime refers to, nr_cpus = none
+#if SENS_VTIME
+    u32 sens_hweight;   // hweight of its time-sensitive cgroup at the last charge, 0 = none
+    u32 sens_vtime_cpu; // CPU whose vtime clock dsq_vtime refers to, nr_cpus = none
 #if LOCK_HINTING
-    u64 rt_queued_at;   // when rt_queue() queued it
+    u64 sens_queued_at; // when sens_queue() queued it
 #endif
 #endif
 
 #if DEBUG
     u64 first_enq_ts;     // armed timestamp for enqueue->dispatch latency
-    u8  rt_enq_bucket;
+    u8  sens_enq_bucket;
 #endif
 };
 
 struct cls_counters {
-    u64 rt;   // # RT cgroups with non-empty DSQ
-    u64 bk;   // # BK cgroups with non-empty DSQ
+    u64 sens; // # time-sensitive cgroups with non-empty DSQ
+    u64 bg;   // # background cgroups with non-empty DSQ
 };
 
 /* CLUSTER COUNTS START */
@@ -270,40 +270,40 @@ struct {
     __type(value, struct cls_counters);
 } cls_cnts SEC(".maps");
 
-static __always_inline void cls_inc(u32 is_rt)
+static __always_inline void cls_inc(u32 is_sens)
 {
     u32 k = 0;
     struct cls_counters *c = bpf_map_lookup_elem(&cls_cnts, &k);
     if (!c) return;
-    if (is_rt) 
-        __sync_fetch_and_add(&c->rt, 1);   // lowers to BPF_XADD
+    if (is_sens) 
+        __sync_fetch_and_add(&c->sens, 1); // lowers to BPF_XADD
     else
-        __sync_fetch_and_add(&c->bk, 1);
+        __sync_fetch_and_add(&c->bg, 1);
 }
 
-static __always_inline void cls_dec(u32 is_rt)
+static __always_inline void cls_dec(u32 is_sens)
 {
     u32 k = 0;
     struct cls_counters *c = bpf_map_lookup_elem(&cls_cnts, &k);
     if (!c) return;
-    if (is_rt)
-        __sync_fetch_and_sub(&c->rt, 1);
+    if (is_sens)
+        __sync_fetch_and_sub(&c->sens, 1);
     else
-        __sync_fetch_and_sub(&c->bk, 1);
+        __sync_fetch_and_sub(&c->bg, 1);
 }
 
-static __always_inline u64 cls_get_rt(void)
+static __always_inline u64 cls_get_sens(void)
 {
     u32 k = 0;
     struct cls_counters *c = bpf_map_lookup_elem(&cls_cnts, &k);
-    return c ? c->rt : 0;
+    return c ? c->sens : 0;
 }
 
-static __always_inline u64 cls_get_bk(void)
+static __always_inline u64 cls_get_bg(void)
 {
     u32 k = 0;
     struct cls_counters *c = bpf_map_lookup_elem(&cls_cnts, &k);
-    return c ? c->bk : 0;
+    return c ? c->bg : 0;
 }
 
 static __always_inline bool increment_enq_count( struct task_ctx *taskc, struct cgrp_ctx *cgc, u64 cgid)
@@ -317,7 +317,7 @@ static __always_inline bool increment_enq_count( struct task_ctx *taskc, struct 
     
         if ( 0 == old )
         {
-            cls_inc(cgc->rt_class);
+            cls_inc(cgc->sens_class);
         }
 
         return true;
@@ -357,7 +357,7 @@ static __always_inline void decrement_enq_count( struct task_ctx *taskc, struct 
             
             if ( 1 == old )
             {
-                cls_dec(cgc->rt_class);
+                cls_dec(cgc->sens_class);
             }
         }
     }
@@ -370,15 +370,15 @@ static __always_inline void decrement_enq_count( struct task_ctx *taskc, struct 
 /* PER-CPU ACCOUNTING START */
 
 /* returns the count before the increment */
-static __always_inline u64 cnt_inc(struct cpu_ctx *cpuc, u32 cpu, s32 pid, bool is_rt)
+static __always_inline u64 cnt_inc(struct cpu_ctx *cpuc, u32 cpu, s32 pid, bool is_sens)
 {
     u64 old;
 
     if (!cpuc) return 0;
-    if (is_rt) {
-        old = __sync_fetch_and_add(&cpuc->rt_cnt, 1);
+    if (is_sens) {
+        old = __sync_fetch_and_add(&cpuc->sens_cnt, 1);
     }
-    else       old = __sync_fetch_and_add(&cpuc->bk_cnt, 1);
+    else       old = __sync_fetch_and_add(&cpuc->bg_cnt, 1);
     return old;
 }
 
@@ -386,7 +386,7 @@ static __always_inline void cnt_inc_pending(struct cpu_ctx *cpuc, u32 cpu)
 {
     if (!cpuc) return;
     
-    __sync_fetch_and_add(&cpuc->bk_cnt_pending, 1);
+    __sync_fetch_and_add(&cpuc->bg_cnt_pending, 1);
 }
 
 static __always_inline void cnt_dec_pending(struct cpu_ctx *cpuc, u32 cpu, s32 pid, u64 cgid)
@@ -397,69 +397,69 @@ static __always_inline void cnt_dec_pending(struct cpu_ctx *cpuc, u32 cpu, s32 p
     }
 
     // atomic decrement; returns previous value
-    u64 old = __sync_fetch_and_sub(&cpuc->bk_cnt_pending, 1);
+    u64 old = __sync_fetch_and_sub(&cpuc->bg_cnt_pending, 1);
 
     if (old == 0) {
         log("\tcnt_dec_pending: ERROR, cnt PENDING underflow on cpu %u", 0, cpu);
-        __sync_fetch_and_add(&cpuc->bk_cnt_pending, 1);
+        __sync_fetch_and_add(&cpuc->bg_cnt_pending, 1);
     }
 }
 
-static __always_inline void cnt_dec(struct cpu_ctx *cpuc, bool is_rt, u32 cpu, s32 pid, u64 cgid)
+static __always_inline void cnt_dec(struct cpu_ctx *cpuc, bool is_sens, u32 cpu, s32 pid, u64 cgid)
 {
     if (!cpuc) {
-        scx_bpf_error("cnt_dec: cpuc NULL for cpu %u (rt=%u)", cpu, (u32)is_rt);
+        scx_bpf_error("cnt_dec: cpuc NULL for cpu %u (sens=%u)", cpu, (u32)is_sens);
         return;
     }
 
-    u64 *cnt_ptr = is_rt ? &cpuc->rt_cnt : &cpuc->bk_cnt;
+    u64 *cnt_ptr = is_sens ? &cpuc->sens_cnt : &cpuc->bg_cnt;
 
     // atomic decrement; returns previous value
     u64 old = __sync_fetch_and_sub(cnt_ptr, 1);
 
     if (old == 0) {
-        log("\tcnt_dec: ERROR, cnt underflow on cpu %u for pid %d", is_rt, cpu, pid);
+        log("\tcnt_dec: ERROR, cnt underflow on cpu %u for pid %d", is_sens, cpu, pid);
 
-        scx_bpf_error("cnt underflow for cpu %u for pid %d (rt=%u)", cpu, pid, (u32)is_rt);
+        scx_bpf_error("cnt underflow for cpu %u for pid %d (sens=%u)", cpu, pid, (u32)is_sens);
     }
 }
 
-enum cpu_runcls { CPU_IDLING = 0, CPU_BK, CPU_RT };
+enum cpu_runcls { CPU_IDLING = 0, CPU_BG, CPU_SENS };
 
 static __attribute__((noinline)) enum cpu_runcls cpu_cls(u32 cpu, u32 pid)
 {  
     struct cpu_ctx *cpuc = bpf_map_lookup_elem(&cpu_ctx, &cpu);
-    if (!cpuc) return CPU_BK; // conservative
+    if (!cpuc) return CPU_BG; // conservative
 
-    if (__sync_fetch_and_add(&cpuc->rt_cnt, 0) )
-        return CPU_RT;
+    if (__sync_fetch_and_add(&cpuc->sens_cnt, 0) )
+        return CPU_SENS;
 
 #if LOCK_HINTING
     if (__sync_fetch_and_add(&cpuc->pi_boost_cnt, 0))
-        return CPU_RT;
+        return CPU_SENS;
 #endif
 
-    u32 claim_pid = __sync_fetch_and_add(&cpuc->rt_claim_pid, 0);
+    u32 claim_pid = __sync_fetch_and_add(&cpuc->sens_claim_pid, 0);
 
     if ( claim_pid != 0 && claim_pid != pid )
-        return CPU_RT;
+        return CPU_SENS;
 
-    if (__sync_fetch_and_add(&cpuc->bk_cnt, 0) || __sync_fetch_and_add(&cpuc->bk_cnt_pending, 0))
-        return CPU_BK;
+    if (__sync_fetch_and_add(&cpuc->bg_cnt, 0) || __sync_fetch_and_add(&cpuc->bg_cnt_pending, 0))
+        return CPU_BG;
     return CPU_IDLING;
 }
 
 /* PER-CPU ACCOUNTING END */
 
 
-/* RT CPU ASSIGNMENT START */
+/* CPU ASSIGNMENT OF TIME-SENSITIVE TASKS START */
 
 struct cpuset_bits {
     __u64 mask[MASK_WORDS];
     __u32 init;
 };
 
-struct rt_task_assignment {
+struct sens_task_assignment {
     __u32 cpu;
     __u64 cgid;
     struct cpuset_bits cpuset;  /* the task's mask when it was assigned */
@@ -469,8 +469,8 @@ struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __uint(max_entries, 65536);
     __type(key, __u32); // pid
-    __type(value, struct rt_task_assignment);
-} rt_task_assignments SEC(".maps");
+    __type(value, struct sens_task_assignment);
+} sens_task_assignments SEC(".maps");
 
 static __always_inline void mask_set_cpu(struct cpuset_bits *st, __u32 cpu) {
     __u32 w = cpu >> 6;  // cpu / 64
@@ -505,7 +505,7 @@ static __always_inline void snapshot_task_mask(const struct task_struct *p,
     st->init = 1;
 }
 
-static __always_inline u64 rt_assigned_count(u32 cpu)
+static __always_inline u64 sens_assigned_count(u32 cpu)
 {
     struct cpu_ctx *cpuc;
 
@@ -516,16 +516,16 @@ static __always_inline u64 rt_assigned_count(u32 cpu)
     if (!cpuc)
         return ~0ULL;
 
-    return __sync_fetch_and_add(&cpuc->rt_assigned_cnt, 0);
+    return __sync_fetch_and_add(&cpuc->sens_assigned_cnt, 0);
 }
 
-/* an RT task is assigned to this CPU */
-static __always_inline bool cpu_rt_active(struct cpu_ctx *cpuc)
+/* a time-sensitive task is assigned to this CPU */
+static __always_inline bool cpu_sens_active(struct cpu_ctx *cpuc)
 {
-    return READ_ONCE(cpuc->rt_assigned_cnt);
+    return READ_ONCE(cpuc->sens_assigned_cnt);
 }
 
-static __always_inline void rt_assigned_count_inc(u32 cpu)
+static __always_inline void sens_assigned_count_inc(u32 cpu)
 {
     struct cpu_ctx *cpuc;
 
@@ -534,10 +534,10 @@ static __always_inline void rt_assigned_count_inc(u32 cpu)
 
     cpuc = bpf_map_lookup_elem(&cpu_ctx, &cpu);
     if (cpuc)
-        __sync_fetch_and_add(&cpuc->rt_assigned_cnt, 1);
+        __sync_fetch_and_add(&cpuc->sens_assigned_cnt, 1);
 }
 
-static __always_inline void rt_assigned_count_dec(u32 cpu)
+static __always_inline void sens_assigned_count_dec(u32 cpu)
 {
     struct cpu_ctx *cpuc;
     u64 old;
@@ -549,9 +549,9 @@ static __always_inline void rt_assigned_count_dec(u32 cpu)
     if (!cpuc)
         return;
 
-    old = __sync_fetch_and_sub(&cpuc->rt_assigned_cnt, 1);
+    old = __sync_fetch_and_sub(&cpuc->sens_assigned_cnt, 1);
     if (!old) {
-        __sync_fetch_and_add(&cpuc->rt_assigned_cnt, 1);
+        __sync_fetch_and_add(&cpuc->sens_assigned_cnt, 1);
         log("\trt_assigned_count_dec: underflow on CPU %u", 1, cpu);
     }
 }
@@ -575,7 +575,7 @@ static __always_inline u32 least_assigned_cpu_in_cpuset(struct cpuset_bits *st)
         if (!assignment_cpuset_allows(st, cpu))
             continue;
 
-        count = rt_assigned_count(cpu);
+        count = sens_assigned_count(cpu);
         if (count < best_count) {
             best_count = count;
             best_cpu = cpu;
@@ -587,15 +587,15 @@ static __always_inline u32 least_assigned_cpu_in_cpuset(struct cpuset_bits *st)
     return best_cpu;
 }
 
-struct rt_balance_ctx {
+struct sens_balance_ctx {
     u32 moved;
 };
 
-static long balance_rt_assignment_cb(void *map, void *key, void *val, void *priv)
+static long balance_sens_assignment_cb(void *map, void *key, void *val, void *priv)
 {
     u32 *pidp = key;
-    struct rt_task_assignment *asn = val;
-    struct rt_balance_ctx *ctx = priv;
+    struct sens_task_assignment *asn = val;
+    struct sens_balance_ctx *ctx = priv;
     u32 src_cpu, dst_cpu;
     u64 src_count, dst_count;
 
@@ -614,7 +614,7 @@ static long balance_rt_assignment_cb(void *map, void *key, void *val, void *priv
     if (src_cpu >= nr_cpus)
         return 0;
 
-    src_count = rt_assigned_count(src_cpu);
+    src_count = sens_assigned_count(src_cpu);
     if (src_count <= 1)
         return 0;
 
@@ -622,16 +622,16 @@ static long balance_rt_assignment_cb(void *map, void *key, void *val, void *priv
     if (dst_cpu >= nr_cpus || dst_cpu == src_cpu)
         return 0;
 
-    dst_count = rt_assigned_count(dst_cpu);
+    dst_count = sens_assigned_count(dst_cpu);
     if (src_count <= dst_count + 1)
         return 0;
 
-    rt_assigned_count_dec(src_cpu);
-    rt_assigned_count_inc(dst_cpu);
+    sens_assigned_count_dec(src_cpu);
+    sens_assigned_count_inc(dst_cpu);
     asn->cpu = dst_cpu;
     ctx->moved++;
 
-    log("\tbalance_rt_assignments: moved pid %u from CPU %u to CPU %u",
+    log("\tbalance_sens_assignments: moved pid %u from CPU %u to CPU %u",
         1, *pidp, src_cpu, dst_cpu);
 
 #if DEBUG
@@ -641,19 +641,19 @@ static long balance_rt_assignment_cb(void *map, void *key, void *val, void *priv
 #endif
 }
 
-#define RT_BALANCE_MAX_MOVES 4
+#define SENS_BALANCE_MAX_MOVES 4
 
-static __attribute__((noinline)) void balance_rt_assignments(void)
+static __attribute__((noinline)) void balance_sens_assignments(void)
 {
 #if DEBUG
     log("\tRT_ASSIGN_DUMP_BEGIN", 1);
 #endif
 
     #pragma clang loop unroll(disable)
-    for (u32 move = 0; move < RT_BALANCE_MAX_MOVES; move++) {
-        struct rt_balance_ctx ctx = {};
+    for (u32 move = 0; move < SENS_BALANCE_MAX_MOVES; move++) {
+        struct sens_balance_ctx ctx = {};
 
-        bpf_for_each_map_elem(&rt_task_assignments, balance_rt_assignment_cb, &ctx, 0);
+        bpf_for_each_map_elem(&sens_task_assignments, balance_sens_assignment_cb, &ctx, 0);
         if (!ctx.moved)
             break;
     }
@@ -663,7 +663,7 @@ static __attribute__((noinline)) void balance_rt_assignments(void)
 #endif
 }
 
-/* RT CPU ASSIGNMENT END */
+/* CPU ASSIGNMENT OF TIME-SENSITIVE TASKS END */
 
 // DUMPING UTILITIES START
 
@@ -694,7 +694,7 @@ static long dump_cgroup_task_cb(void *map, void *key, void *val, void *priv)
     if (info->cgid != ctx->target_cgid)
         return 0;
 
-    // Channel 0 or rt_class doesn’t matter here; use 0
+    // Channel 0 or sens_class doesn’t matter here; use 0
     log("\tTASK_VTIME cgid=%llu pid=%u vtime=%llu",
         0,
         info->cgid,
@@ -729,13 +729,13 @@ static __always_inline void dump_cgroup_tasks( u32 pid, u64 cgid, u64 vtime )
 
 // DUMPING UTILITIES END
 
-static __always_inline bool str_contains_rt_cgroup_name(const char *s)
+static __always_inline bool str_contains_sens_cgroup_name(const char *s)
 {
-    const char target[] = RT_CGROUP_NAME;
+    const char target[] = SENS_CGROUP_NAME;
 
-    _Static_assert(sizeof(target) > 1, "RT_CGROUP_NAME must not be empty");
+    _Static_assert(sizeof(target) > 1, "SENS_CGROUP_NAME must not be empty");
     _Static_assert(sizeof(target) <= CGROUP_NAME_LEN,
-                   "RT_CGROUP_NAME is longer than CGROUP_NAME_LEN");
+                   "SENS_CGROUP_NAME is longer than CGROUP_NAME_LEN");
 
 #pragma clang loop unroll(full)
     for (u32 i = 0; i <= CGROUP_NAME_LEN - sizeof(target); i++) {
@@ -757,9 +757,9 @@ static __always_inline bool str_contains_rt_cgroup_name(const char *s)
     return false;
 }
 
-// Check if cgroup name or its parent contains RT_CGROUP_NAME.
-// Change RT_CGROUP_NAME to "time-sensitive", "interactive", or the string of your liking.
-static __always_inline bool is_cgroup_rt(struct cgroup *cgrp)
+// Check if cgroup name or its parent contains SENS_CGROUP_NAME.
+// Change SENS_CGROUP_NAME to "time-sensitive", "interactive", or the string of your liking.
+static __always_inline bool is_cgroup_sens(struct cgroup *cgrp)
 {
     struct kernfs_node *kn  = NULL;
     struct kernfs_node *pkn = NULL;
@@ -776,7 +776,7 @@ static __always_inline bool is_cgroup_rt(struct cgroup *cgrp)
 
     bpf_probe_read_kernel(&nptr, sizeof(nptr), &kn->name);
     bpf_probe_read_kernel_str(leaf, sizeof(leaf), nptr);
-    if (str_contains_rt_cgroup_name(leaf))
+    if (str_contains_sens_cgroup_name(leaf))
         return true;
 
     // parent name (root has no parent)
@@ -787,20 +787,20 @@ static __always_inline bool is_cgroup_rt(struct cgroup *cgrp)
     bpf_probe_read_kernel(&pptr, sizeof(pptr), &pkn->name);
     bpf_probe_read_kernel_str(par, sizeof(par), pptr);
 
-    return str_contains_rt_cgroup_name(par);
+    return str_contains_sens_cgroup_name(par);
 }
 
-/* kernel threads are RT, or RT tasks starve the RCU and sched_ext watchdog kthreads */
+/* kernel threads are time-sensitive, or time-sensitive tasks starve the RCU and sched_ext watchdog kthreads */
 static __always_inline bool is_kthread(const struct task_struct *p)
 {
     return p->flags & PF_KTHREAD;
 }
 
-/* the class without PI promotion: RT cgroup, kernel thread, or the loader */
-static __always_inline u8 task_base_rt_class(const struct task_struct *p,
-                                             u8 cgrp_rt_class)
+/* the class without PI promotion: time-sensitive cgroup, kernel thread, or the loader */
+static __always_inline u8 task_base_sens_class(const struct task_struct *p,
+                                             u8 cgrp_sens_class)
 {
-    if (cgrp_rt_class || is_kthread(p))
+    if (cgrp_sens_class || is_kthread(p))
         return 1;
     return loader_tgid && (u32)p->tgid == loader_tgid;
 }
@@ -837,7 +837,7 @@ static void cgrp_enqueue_stat( struct cgroup *cgrp, struct cgrp_ctx* cgc, s32 pi
 
         bpf_probe_read_kernel_str(cg_stat->name, sizeof(cg_stat->name), cgrp->kn->name);
         cg_stat->weight = cgc->weight;
-        cg_stat->rt_class = is_cgroup_rt( cgrp );
+        cg_stat->sens_class = is_cgroup_sens( cgrp );
     }
 
     __sync_fetch_and_add( &cg_stat->enq_cnt, 1 );
@@ -849,7 +849,7 @@ static void cgrp_enqueue_stat( struct cgroup *cgrp, struct cgrp_ctx* cgc, s32 pi
         __u64 ts = bpf_ktime_get_ns();
 
         __sync_val_compare_and_swap( &cg_stat->first_enq_ts, 0, ts );
-        log("\tcgrp_enqueue_stat: setting first_enq_ts = %llu for pid %d", cgc->rt_class, ts, pid);
+        log("\tcgrp_enqueue_stat: setting first_enq_ts = %llu for pid %d", cgc->sens_class, ts, pid);
     }
 #endif
 }
@@ -879,7 +879,7 @@ static void cgrp_dispatch_stat( __u64 cgid, struct cgrp_ctx* cgc, struct cpu_ctx
     
     __u64 lat = now - ts;
 
-    log("\tcgrp_dispatch_stat: ts = %llu, now = %llu, bumping count", cgc->rt_class, ts, now);
+    log("\tcgrp_dispatch_stat: ts = %llu, now = %llu, bumping count", cgc->sens_class, ts, now);
 
     __sync_fetch_and_add( &cg_stat->lat_sum_ns, lat );
     __u64 lat_cnt = __sync_fetch_and_add( &cg_stat->lat_cnt, 1 );
@@ -892,8 +892,8 @@ static void cgrp_dispatch_stat( __u64 cgid, struct cgrp_ctx* cgc, struct cpu_ctx
 
     if ( lat_cnt > 100 && ( lat > lat_max || ( lat / 10000 ) >= 10 ) )
     {
-        if ( cgc->rt_class )
-            log("\tcgrp_dispatch_stat: lat = %llu.%llu ms (rt_class = %d), NEW MAX!", cgc->rt_class, lat_ms_int, lat_ms_frac, cgc->rt_class);
+        if ( cgc->sens_class )
+            log("\tcgrp_dispatch_stat: lat = %llu.%llu ms (sens_class = %d), NEW MAX!", cgc->sens_class, lat_ms_int, lat_ms_frac, cgc->sens_class);
 
         __sync_val_compare_and_swap( &cg_stat->lat_max, lat_max, lat );
     }
@@ -952,15 +952,15 @@ task_enqueue_stat(struct task_struct *p, struct task_ctx *taskc, u64 cgid, bool 
 
         if (is_idle)
         {
-            taskc->rt_enq_bucket = CPU_IDLING;
+            taskc->sens_enq_bucket = CPU_IDLING;
         }
         else if (can_kick)
         {
-            taskc->rt_enq_bucket = CPU_BK;
+            taskc->sens_enq_bucket = CPU_BG;
         }
         else 
         {
-            taskc->rt_enq_bucket = CPU_RT;
+            taskc->sens_enq_bucket = CPU_SENS;
         }
     }
 #endif
@@ -998,23 +998,23 @@ task_running_stat(struct task_struct *p, struct task_ctx *taskc,
     u64 *enq_sum_ns;
     u64 *enq_max;
     
-    if ( CPU_IDLING == taskc->rt_enq_bucket )
+    if ( CPU_IDLING == taskc->sens_enq_bucket )
     {
         enq_cnt = &cg_stat->enq_idle_cnt;
         enq_max = &cg_stat->enq_idle_max;
         enq_sum_ns = &cg_stat->enq_idle_sum_ns;
     }
-    else if ( CPU_BK == taskc->rt_enq_bucket)
+    else if ( CPU_BG == taskc->sens_enq_bucket)
     {
-        enq_cnt = &cg_stat->enq_bk_cnt;
-        enq_max = &cg_stat->enq_bk_max;
-        enq_sum_ns = &cg_stat->enq_bk_sum_ns;
+        enq_cnt = &cg_stat->enq_bg_cnt;
+        enq_max = &cg_stat->enq_bg_max;
+        enq_sum_ns = &cg_stat->enq_bg_sum_ns;
     }
     else
     {
-        enq_cnt = &cg_stat->enq_rt_cnt;
-        enq_max = &cg_stat->enq_rt_max;
-        enq_sum_ns = &cg_stat->enq_rt_sum_ns;
+        enq_cnt = &cg_stat->enq_sens_cnt;
+        enq_max = &cg_stat->enq_sens_max;
+        enq_sum_ns = &cg_stat->enq_sens_sum_ns;
     }
 
     __sync_fetch_and_add(enq_sum_ns, lat);
@@ -1025,7 +1025,7 @@ task_running_stat(struct task_struct *p, struct task_ctx *taskc,
         u64 lat_ms_int  = lat / 1000000;
         u64 lat_ms_frac = lat % 1000000;
 
-        log("\t\ttask_running_stat: NEW MAX %u with lat = %llu.%llu ms for pid %d (ts=%llu),", cgc->rt_class, taskc->rt_enq_bucket, lat_ms_int, lat_ms_frac, p->pid, ts);
+        log("\t\ttask_running_stat: NEW MAX %u with lat = %llu.%llu ms for pid %d (ts=%llu),", cgc->sens_class, taskc->sens_enq_bucket, lat_ms_int, lat_ms_frac, p->pid, ts);
 
         __sync_val_compare_and_swap(enq_max, lat_max, lat);
     }
@@ -1063,14 +1063,14 @@ static bool cgv_node_less(struct bpf_rb_node *a, const struct bpf_rb_node *b)
 #define DUMP_MAX_NODES 16
 
 
-static __always_inline void dump_bk_tree(void)
+static __always_inline void dump_bg_tree(void)
 {
 #if DEBUG
     struct cgv_node *nodes[DUMP_MAX_NODES];
     int i, cnt = 0;
-    struct bpf_rb_root *root = &cgv_tree_bk;
+    struct bpf_rb_root *root = &cgv_tree_bg;
 
-    /* 1) Take up to DUMP_MAX_NODES nodes out of the BK tree */
+    /* 1) Take up to DUMP_MAX_NODES nodes out of the background tree */
     bpf_spin_lock(&cgv_tree_lock);
 
 #pragma clang loop unroll(full)
@@ -1102,15 +1102,15 @@ static __always_inline void dump_bk_tree(void)
 
         struct cgv_node *node = nodes[i];
 
-        /* First log argument is your "rt_class"/channel; use 0 for BK */
-        log("TREE_DEBUG_BK[%d] cgid=%llu cvtime=%llu",
-            0,          /* rt_class / channel */
+        /* First log argument is your "sens_class"/channel; use 0 for background */
+        log("TREE_DEBUG_BG[%d] cgid=%llu cvtime=%llu",
+            0,          /* sens_class / channel */
             i,
             node->cgid,
             node->cvtime);
     }
 
-    /* 3) Re-insert the nodes to restore the BK tree exactly as it was */
+    /* 3) Re-insert the nodes to restore the background tree exactly as it was */
     bpf_spin_lock(&cgv_tree_lock);
 
 #pragma clang loop unroll(full)
@@ -1188,15 +1188,15 @@ static struct cgrp_ctx *find_ancestor_cgrp_ctx(struct cgroup *cgrp, int level)
 }
 
 /*
- * taskc->cnt_at: the CPU and class (rt_cnt or bk_cnt) a task is counted in, 0 = none.
- * One word, so a count is always taken back in its own class, and the lock-hint
- * boost on another CPU can change the class with one atomic op.
+ * taskc->cnt_at: the CPU and class (sens_cnt or bg_cnt) a task is counted in, 0
+ * = none. One word, so a count is always taken back in its own class, and the
+ * lock-hint boost on another CPU can change the class with one atomic op.
  */
 #define CNT_NONE 0
 
-static __always_inline u32 cnt_pack(u32 cpu, bool rt)
+static __always_inline u32 cnt_pack(u32 cpu, bool sens)
 {
-    return ((cpu << 1) | (u32)rt) + 1;
+    return ((cpu << 1) | (u32)sens) + 1;
 }
 
 static __always_inline u32 cnt_cpu_of(u32 v)
@@ -1204,7 +1204,7 @@ static __always_inline u32 cnt_cpu_of(u32 v)
     return v == CNT_NONE ? nr_cpus : (v - 1) >> 1;
 }
 
-static __always_inline bool cnt_rt_of(u32 v)
+static __always_inline bool cnt_sens_of(u32 v)
 {
     return (v - 1) & 1;
 }
@@ -1228,21 +1228,21 @@ static __always_inline u32 cnt_release(struct task_ctx *taskc, s32 pid, u64 cgid
 
     if (cpu >= nr_cpus)
         return nr_cpus;
-    cnt_dec(find_cpu_ctx(cpu), cnt_rt_of(old), cpu, pid, cgid);
+    cnt_dec(find_cpu_ctx(cpu), cnt_sens_of(old), cpu, pid, cgid);
     return cpu;
 }
 
 /* count the task on cpu; returns the count before */
 static __always_inline u64 cnt_add(struct task_ctx *taskc, struct cpu_ctx *cpuc,
-                                   u32 cpu, bool rt, s32 pid)
+                                   u32 cpu, bool sens, s32 pid)
 {
     u64 prev;
 
     if (!cpuc)
         return 0;
     cnt_release(taskc, pid, 0);  /* not expected: enqueue() took back a requeued count */
-    prev = cnt_inc(cpuc, cpu, pid, rt);
-    WRITE_ONCE(taskc->cnt_at, cnt_pack(cpu, rt));
+    prev = cnt_inc(cpuc, cpu, pid, sens);
+    WRITE_ONCE(taskc->cnt_at, cnt_pack(cpu, sens));
     return prev;
 }
 
@@ -1290,7 +1290,7 @@ struct {
 
 /* runs on the waiter's CPU: count in the new class, swap the class, drop the old count */
 static __always_inline void pi_convert_count(struct task_ctx *taskc,
-                                             bool to_rt)
+                                             bool to_sens)
 {
     struct cpu_ctx *cpuc;
     u32 cur, cpu;
@@ -1300,20 +1300,20 @@ static __always_inline void pi_convert_count(struct task_ctx *taskc,
 
     cur = READ_ONCE(taskc->cnt_at);
     cpu = cnt_cpu_of(cur);
-    if (cpu >= nr_cpus || cnt_rt_of(cur) == to_rt)
+    if (cpu >= nr_cpus || cnt_sens_of(cur) == to_sens)
         return;
 
     cpuc = find_cpu_ctx(cpu);
     if (!cpuc)
         return;
 
-    cnt_inc(cpuc, cpu, 0, to_rt);
+    cnt_inc(cpuc, cpu, 0, to_sens);
     /* switch only if cnt_at is unchanged; else the holder stopped or was recounted: undo */
-    if (__sync_val_compare_and_swap(&taskc->cnt_at, cur, cnt_pack(cpu, to_rt)) != cur) {
-        cnt_dec(cpuc, to_rt, cpu, 0, 0);
+    if (__sync_val_compare_and_swap(&taskc->cnt_at, cur, cnt_pack(cpu, to_sens)) != cur) {
+        cnt_dec(cpuc, to_sens, cpu, 0, 0);
         return;
     }
-    cnt_dec(cpuc, !to_rt, cpu, 0, 0);
+    cnt_dec(cpuc, !to_sens, cpu, 0, 0);
 }
 
 static u32 pi_nr_boosted;	/* sum of pi_boost_cnt: CPUs that run a boosted holder */
@@ -1371,7 +1371,7 @@ static __always_inline void pi_boost_dec(struct task_ctx *taskc, s32 pid)
 }
 
 /* Returns true if this call boosted the task (its first waiter) */
-static __always_inline bool pi_set_task_rt(struct task_ctx *taskc, s32 pid)
+static __always_inline bool pi_set_task_sens(struct task_ctx *taskc, s32 pid)
 {
     u32 old;
 
@@ -1382,8 +1382,8 @@ static __always_inline bool pi_set_task_rt(struct task_ctx *taskc, s32 pid)
     if (old == 0) {
         u32 cpu;
 
-        /* the class first: a holder counted from now on is counted as RT */
-        taskc->rt_class = 1;
+        /* the class first: a holder counted from now on is counted as time-sensitive */
+        taskc->sens_class = 1;
         pi_convert_count(taskc, true);
         cpu = counted_cpu(taskc);
         if (cpu < nr_cpus) {
@@ -1393,7 +1393,7 @@ static __always_inline bool pi_set_task_rt(struct task_ctx *taskc, s32 pid)
                 pi_boost_dec(taskc, pid);
         }
         stat_inc(STAT_LOCK_HINT_BOOST);
-        log("\tpi_set_task_rt: pid %d boosted to RT", 2, pid);
+        log("\tpi_set_task_sens: pid %d boosted to time-sensitive", 2, pid);
     }
     return old == 0;
 }
@@ -1411,7 +1411,7 @@ static __always_inline void pi_board_clear(u32 pid)
     }
 }
 
-static __always_inline void pi_clear_task_rt(struct task_ctx *taskc, s32 pid)
+static __always_inline void pi_clear_task_sens(struct task_ctx *taskc, s32 pid)
 {
     u32 old;
 
@@ -1425,12 +1425,12 @@ static __always_inline void pi_clear_task_rt(struct task_ctx *taskc, s32 pid)
     }
 
     if (old == 1) {
-        taskc->rt_class = taskc->cgrp_rt_class;
-        pi_convert_count(taskc, taskc->cgrp_rt_class);
+        taskc->sens_class = taskc->cgrp_sens_class;
+        pi_convert_count(taskc, taskc->cgrp_sens_class);
         pi_boost_dec(taskc, pid);
         pi_board_clear(pid);
-        log("\tpi_clear_task_rt: pid %d restored to class %u",
-            2, pid, (u32)taskc->rt_class);
+        log("\tpi_clear_task_sens: pid %d restored to class %u",
+            2, pid, (u32)taskc->sens_class);
     }
 }
 
@@ -1455,7 +1455,7 @@ static __always_inline void pi_finish_waiter(u32 waiter_pid)
         return;
 
     owner_ctx = bpf_task_storage_get(&task_ctx, owner, 0, 0);
-    pi_clear_task_rt(owner_ctx, owner_pid);
+    pi_clear_task_sens(owner_ctx, owner_pid);
     bpf_task_release(owner);
 }
 
@@ -1492,9 +1492,9 @@ static __always_inline void pi_cleanup_exiting_task(u32 pid,
         bpf_for_each_map_elem(&pi_waiter_owner_map, pi_exit_cleanup_cb, &ctx, 0);
 }
 
-enum pi_holder_queue { PI_HOLDER_UNQUEUED, PI_HOLDER_LOCAL, PI_HOLDER_BK };
+enum pi_holder_queue { PI_HOLDER_UNQUEUED, PI_HOLDER_LOCAL, PI_HOLDER_BG };
 
-/* Where @p waits: nowhere (running, sleeping, being enqueued), a local queue, a BK queue */
+/* Where @p waits: nowhere (running, sleeping, being enqueued), a local queue, a background queue */
 static __always_inline enum pi_holder_queue pi_holder_queue(struct task_struct *p)
 {
     struct scx_dispatch_q *dsq = BPF_CORE_READ(p, scx.dsq);
@@ -1502,11 +1502,11 @@ static __always_inline enum pi_holder_queue pi_holder_queue(struct task_struct *
     if (!dsq)
         return PI_HOLDER_UNQUEUED;
     u64 id = BPF_CORE_READ(dsq, id);
-#if RT_VTIME
-    if (is_rt_dsq(id))
-        return PI_HOLDER_LOCAL;	/* runs by RT vtime on its CPU */
+#if SENS_VTIME
+    if (is_sens_dsq(id))
+        return PI_HOLDER_LOCAL;	/* runs by vtime on its CPU */
 #endif
-    return id & SCX_DSQ_FLAG_BUILTIN ? PI_HOLDER_LOCAL : PI_HOLDER_BK;
+    return id & SCX_DSQ_FLAG_BUILTIN ? PI_HOLDER_LOCAL : PI_HOLDER_BG;
 }
 
 static long pg_rb_cb(const struct bpf_dynptr *dynptr, void *ctx)
@@ -1546,9 +1546,9 @@ static long pg_rb_cb(const struct bpf_dynptr *dynptr, void *ctx)
     waiter_ctx = bpf_task_storage_get(&task_ctx, waiter, 0, 0);
     owner_ctx = bpf_task_storage_get(&task_ctx, owner, 0, 0);
 
-    /* Is an RT task waiting on a BK task? */
-    if (waiter_ctx && waiter_ctx->rt_class == 1 &&
-        owner_ctx && owner_ctx->rt_class == 0) {
+    /* Is a time-sensitive task waiting on a background task? */
+    if (waiter_ctx && waiter_ctx->sens_class == 1 &&
+        owner_ctx && owner_ctx->sens_class == 0) {
         u32 waiter_pid = ev.pid;
         u32 owner_pid = ev.owner_pid;
         u32 *existing_owner;
@@ -1565,7 +1565,7 @@ static long pg_rb_cb(const struct bpf_dynptr *dynptr, void *ctx)
             if (bpf_map_update_elem(&pi_waiter_owner_map, &waiter_pid,
                                     &owner_pid, BPF_ANY))
                 goto release;	/* no boost without the entry that ends it */
-            boosted = pi_set_task_rt(owner_ctx, owner_pid);
+            boosted = pi_set_task_sens(owner_ctx, owner_pid);
         }
 
         /*
@@ -1638,14 +1638,15 @@ static __always_inline void pg_rb_try_drain(void)
 #endif /* LOCK_HINTING */
 
 /*
- * @cgc's share among the RT cgroups: its part of the parent's RT share by
- * weight. A BK cgroup, or one with no active RT sibling, inherits the parent's.
+ * @cgc's share among the time-sensitive cgroups: its part of the parent's
+ * time-sensitive share by weight. A background cgroup, or one with no active
+ * time-sensitive sibling, inherits the parent's.
  */
-static __always_inline u32 rt_child_hweight(struct cgrp_ctx *pcgc, struct cgrp_ctx *cgc)
+static __always_inline u32 sens_child_hweight(struct cgrp_ctx *pcgc, struct cgrp_ctx *cgc)
 {
-    if (!cgc->rt_class || !pcgc->rt_weight_sum)
-        return pcgc->rt_hweight;
-    return div_round_up((u64)pcgc->rt_hweight * cgc->weight, pcgc->rt_weight_sum);
+    if (!cgc->sens_class || !pcgc->sens_weight_sum)
+        return pcgc->sens_hweight;
+    return div_round_up((u64)pcgc->sens_hweight * cgc->weight, pcgc->sens_weight_sum);
 }
 
 static void cgrp_refresh_hweight(struct cgroup *cgrp, struct cgrp_ctx *cgc)
@@ -1673,7 +1674,7 @@ static void cgrp_refresh_hweight(struct cgroup *cgrp, struct cgrp_ctx *cgc)
 
         if (!level) {
             cgc->hweight = HWEIGHT_ONE;
-            cgc->rt_hweight = HWEIGHT_ONE;
+            cgc->sens_hweight = HWEIGHT_ONE;
             cgc->hweight_gen = hweight_gen;
         } else {
             struct cgrp_ctx *pcgc;
@@ -1696,7 +1697,7 @@ static void cgrp_refresh_hweight(struct cgroup *cgrp, struct cgrp_ctx *cgc)
                 cgc->hweight =
                     div_round_up(pcgc->hweight * cgc->weight,
                             pcgc->child_weight_sum);
-                cgc->rt_hweight = rt_child_hweight(pcgc, cgc);
+                cgc->sens_hweight = sens_child_hweight(pcgc, cgc);
             }
             bpf_spin_unlock(&cgv_tree_lock);
 
@@ -1749,7 +1750,7 @@ static void cgrp_enqueued(struct cgroup *cgrp, struct cgrp_ctx *cgc)
         cgv_node = bpf_kptr_xchg(&cgc->node, NULL);
         if (!cgv_node) {
 #if DEBUG
-            log("\tcgrp_enqueued: skip because cgc->queued == 1 for cgid %llu (%s)", cgc->rt_class, cgid, cg_name_buf);
+            log("\tcgrp_enqueued: skip because cgc->queued == 1 for cgid %llu (%s)", cgc->sens_class, cgid, cg_name_buf);
 #endif
             stat_inc(STAT_ENQ_SKIP);
             return;
@@ -1764,35 +1765,35 @@ static void cgrp_enqueued(struct cgroup *cgrp, struct cgrp_ctx *cgc)
     if (!cgv_node) 
     {
 #if DEBUG
-        log("\tcgrp_enqueued: cancelled because cgc->node is NULL (already on the rbtree) for cgid %llu (%s)", cgc->rt_class, cgid, cg_name_buf);
+        log("\tcgrp_enqueued: cancelled because cgc->node is NULL (already on the rbtree) for cgid %llu (%s)", cgc->sens_class, cgid, cg_name_buf);
 #endif
         stat_inc(STAT_ENQ_RACE);
         return;
     }
 
 #if DEBUG
-    log("\tcgrp_enqueued: confirmed cgc->node has been set to NULL for cgid %llu (%s) with cvtime=%llu", cgc->rt_class, cgid, cg_name_buf, cgv_node->cvtime);
+    log("\tcgrp_enqueued: confirmed cgc->node has been set to NULL for cgid %llu (%s) with cvtime=%llu", cgc->sens_class, cgid, cg_name_buf, cgv_node->cvtime);
 
-    if (cgc->rt_class)
+    if (cgc->sens_class)
     {
-        log("\tcgrp_enqueued: enqueue new cgid %llu (%s) to REAL-TIME tree!", cgc->rt_class, cgid, cg_name_buf);
+        log("\tcgrp_enqueued: enqueue new cgid %llu (%s) to REAL-TIME tree!", cgc->sens_class, cgid, cg_name_buf);
     }
     else
     {
-        log("\tcgrp_enqueued: enqueue new cgid %llu (%s) to BACKGROUND tree!", cgc->rt_class, cgid, cg_name_buf);
+        log("\tcgrp_enqueued: enqueue new cgid %llu (%s) to BACKGROUND tree!", cgc->sens_class, cgid, cg_name_buf);
     }
 #endif
 
     bpf_spin_lock(&cgv_tree_lock);
     cgrp_cap_budget(cgv_node, cgc);
 
-    if (cgc->rt_class)
+    if (cgc->sens_class)
     {
-        bpf_rbtree_add(&cgv_tree_rt, &cgv_node->rb_node, cgv_node_less);
+        bpf_rbtree_add(&cgv_tree_sens, &cgv_node->rb_node, cgv_node_less);
     }
     else 
     {
-        bpf_rbtree_add(&cgv_tree_bk, &cgv_node->rb_node, cgv_node_less);
+        bpf_rbtree_add(&cgv_tree_bg, &cgv_node->rb_node, cgv_node_less);
     }
 
     bpf_spin_unlock(&cgv_tree_lock);
@@ -1800,15 +1801,15 @@ static void cgrp_enqueued(struct cgroup *cgrp, struct cgrp_ctx *cgc)
 
 /* CPUSET ASSIGNMENT START */
 
-static u32 assign_rt_cpu(struct task_struct *p,
+static u32 assign_sens_cpu(struct task_struct *p,
                                          struct cgroup *cgrp,
                                          struct task_ctx *taskc,
                                          bool force)
 {
     u32 pid = (__u32)p->pid;
     u64 cgid;
-    struct rt_task_assignment *old_asn;
-    struct rt_task_assignment new_asn = {};
+    struct sens_task_assignment *old_asn;
+    struct sens_task_assignment new_asn = {};
     struct cpuset_bits *st = &new_asn.cpuset;
     u32 old_cpu = nr_cpus;
     u32 new_cpu;
@@ -1820,17 +1821,17 @@ static u32 assign_rt_cpu(struct task_struct *p,
 
     snapshot_task_mask(p, st);
 
-    old_asn = bpf_map_lookup_elem(&rt_task_assignments, &pid);
+    old_asn = bpf_map_lookup_elem(&sens_task_assignments, &pid);
     if (old_asn) {
         old_cpu = old_asn->cpu;
 
         if (!force && old_asn->cgid == cgid &&
             old_cpu < nr_cpus && assignment_cpuset_allows(st, old_cpu)) {
-            taskc->rt_cpu = old_cpu;
+            taskc->sens_cpu = old_cpu;
             return old_cpu;
         }
-    } else if (taskc->rt_cpu < nr_cpus) {
-        old_cpu = taskc->rt_cpu;
+    } else if (taskc->sens_cpu < nr_cpus) {
+        old_cpu = taskc->sens_cpu;
     }
 
     new_cpu = least_assigned_cpu_in_cpuset(st);
@@ -1841,82 +1842,82 @@ static u32 assign_rt_cpu(struct task_struct *p,
         return nr_cpus;
 
     if (old_cpu < nr_cpus && old_cpu != new_cpu)
-        rt_assigned_count_dec(old_cpu);
+        sens_assigned_count_dec(old_cpu);
 
     if (old_cpu != new_cpu)
-        rt_assigned_count_inc(new_cpu);
+        sens_assigned_count_inc(new_cpu);
 
     new_asn.cpu = new_cpu;
     new_asn.cgid = cgid;
 
-    bpf_map_update_elem(&rt_task_assignments, &pid, &new_asn, BPF_ANY);
-    taskc->rt_cpu = new_cpu;
+    bpf_map_update_elem(&sens_task_assignments, &pid, &new_asn, BPF_ANY);
+    taskc->sens_cpu = new_cpu;
 
-    log("\tassign_rt_cpu: pid %d comm %s cgid=%llu cpu %u -> %u",
+    log("\tassign_sens_cpu: pid %d comm %s cgid=%llu cpu %u -> %u",
         1, p->pid, p->comm, cgid, old_cpu, new_cpu);
 
-    balance_rt_assignments();
+    balance_sens_assignments();
 
     return new_cpu;
 }
 
-static u32 get_or_assign_rt_cpu(struct task_struct *p,
+static u32 get_or_assign_sens_cpu(struct task_struct *p,
                                                 const struct cpumask *allowed)
 {
     struct task_ctx * taskc = bpf_task_storage_get(&task_ctx, p, 0, 0);
-    struct rt_task_assignment *asn;
+    struct sens_task_assignment *asn;
     struct cgroup *cgrp;
     u32 pid = (__u32)p->pid;
     u32 cpu;
 
     if (!taskc)
     {
-        scx_bpf_error("get_or_assign_rt_cpu:: taskc is NULL");
+        scx_bpf_error("get_or_assign_sens_cpu:: taskc is NULL");
         return bpf_cpumask_first(allowed);
     }
 
-    asn = bpf_map_lookup_elem(&rt_task_assignments, &pid);
+    asn = bpf_map_lookup_elem(&sens_task_assignments, &pid);
     if (asn && asn->cpu < nr_cpus && bpf_cpumask_test_cpu((s32)asn->cpu, allowed)) {
-        taskc->rt_cpu = asn->cpu;
+        taskc->sens_cpu = asn->cpu;
         return asn->cpu;
     }
 
-    cpu = taskc->rt_cpu;
+    cpu = taskc->sens_cpu;
     if (cpu < nr_cpus && bpf_cpumask_test_cpu((s32)cpu, allowed))
         return cpu;
 
     cgrp = scx_bpf_task_cgroup(p);
-    cpu = assign_rt_cpu(p, cgrp, taskc, false);
+    cpu = assign_sens_cpu(p, cgrp, taskc, false);
     bpf_cgroup_release(cgrp);
 
     return cpu;
 }
 
-static void release_rt_cpu_assignment(struct task_struct *p,
+static void release_sens_cpu_assignment(struct task_struct *p,
                                                      struct task_ctx *taskc)
 {
     u32 pid = (__u32)p->pid;
-    struct rt_task_assignment *asn;
+    struct sens_task_assignment *asn;
     u32 old_cpu = nr_cpus;
 
-    asn = bpf_map_lookup_elem(&rt_task_assignments, &pid);
+    asn = bpf_map_lookup_elem(&sens_task_assignments, &pid);
     if (asn)
         old_cpu = asn->cpu;
-    else if (taskc && taskc->rt_cpu < nr_cpus)
-        old_cpu = taskc->rt_cpu;
+    else if (taskc && taskc->sens_cpu < nr_cpus)
+        old_cpu = taskc->sens_cpu;
 
     if (old_cpu < nr_cpus)
-        rt_assigned_count_dec(old_cpu);
+        sens_assigned_count_dec(old_cpu);
 
-    bpf_map_delete_elem(&rt_task_assignments, &pid);
+    bpf_map_delete_elem(&sens_task_assignments, &pid);
 
     if (taskc)
-        taskc->rt_cpu = nr_cpus;
+        taskc->sens_cpu = nr_cpus;
 
-    log("\trelease_rt_cpu_assignment: pid %d comm %s released CPU %u",
+    log("\trelease_sens_cpu_assignment: pid %d comm %s released CPU %u",
         1, p->pid, p->comm, old_cpu);
 
-    balance_rt_assignments();
+    balance_sens_assignments();
 }
 
 
@@ -1924,18 +1925,18 @@ static void release_rt_cpu_assignment(struct task_struct *p,
 
 #if PIN_TASKS
 /*
- * @cpu is taken by a higher sched class or by another RT task: run where the
- * task last ran unless an RT task is there, else on an idle CPU, else on a CPU
- * that runs BK work (the assignment stays).
+ * @cpu is taken by a higher sched class or by another time-sensitive task: run
+ * where the task last ran unless a time-sensitive task is there, else on an
+ * idle CPU, else on a CPU that runs background work (the assignment stays).
  */
-static __always_inline u32 rt_cpu_elsewhere(struct task_struct *p, u32 cpu)
+static __always_inline u32 sens_cpu_elsewhere(struct task_struct *p, u32 cpu)
 {
     s32 alt = scx_bpf_task_cpu(p);
-    u32 c, bk = nr_cpus;
+    u32 c, bg = nr_cpus;
 
     if (alt >= 0 && (u32)alt != cpu && (u32)alt < nr_cpus &&
         bpf_cpumask_test_cpu(alt, p->cpus_ptr) &&
-        cpu_cls(alt, p->pid) != CPU_RT && !cpu_released(alt))
+        cpu_cls(alt, p->pid) != CPU_SENS && !cpu_released(alt))
         return alt;
 
     bpf_for(c, 0, nr_cpus) {
@@ -1943,31 +1944,31 @@ static __always_inline u32 rt_cpu_elsewhere(struct task_struct *p, u32 cpu)
 
         if (c == cpu || !bpf_cpumask_test_cpu(c, p->cpus_ptr) || cpu_released(c))
             continue;
-        /* RT first: a CPU is idle for a moment, too, when its RT task starts a new slice */
+        /* sens_cnt first: a CPU is idle for a moment, too, when its task starts a new slice */
         cls = cpu_cls(c, p->pid);
-        if (cls == CPU_RT)
+        if (cls == CPU_SENS)
             continue;
         if (scx_bpf_test_and_clear_cpu_idle(c))
             return c;
-        if (cls == CPU_BK && bk == nr_cpus)
-            bk = c;
+        if (cls == CPU_BG && bg == nr_cpus)
+            bg = c;
     }
-    return bk < nr_cpus ? bk : cpu;
+    return bg < nr_cpus ? bg : cpu;
 }
 
 /* Is @cpu valid, not taken by a higher sched class, and still allowed for @p? */
-static __always_inline bool rt_can_stay_on(struct task_struct *p, s32 cpu)
+static __always_inline bool sens_can_stay_on(struct task_struct *p, s32 cpu)
 {
     return cpu >= 0 && (u32)cpu < nr_cpus && !cpu_released(cpu) &&
            bpf_cpumask_test_cpu(cpu, p->cpus_ptr);
 }
 
 /*
- * The CPU for an RT task that is enqueued again without having slept: its
- * current one. Of two CPU-bound tasks, one leaves it for a CPU without RT work.
- * nr_cpus: it cannot stay.
+ * The CPU for a time-sensitive task that is enqueued again without having
+ * slept: its current one. Of two CPU-bound tasks, one leaves it for a CPU
+ * without time-sensitive work. nr_cpus: it cannot stay.
  */
-static __always_inline u32 rt_cpu_requeue(struct task_struct *p, struct task_ctx *taskc,
+static __always_inline u32 sens_cpu_requeue(struct task_struct *p, struct task_ctx *taskc,
                                           u64 enq_flags)
 {
     s32 last = scx_bpf_task_cpu(p);
@@ -1975,9 +1976,9 @@ static __always_inline u32 rt_cpu_requeue(struct task_struct *p, struct task_ctx
     bool shared;
     u64 now;
 
-    /* get_or_assign_rt_cpu() may assign an RT CPU: keep it second */
-    if (!rt_can_stay_on(p, last) ||
-        get_or_assign_rt_cpu(p, (const struct cpumask *)p->cpus_ptr) >= nr_cpus)
+    /* get_or_assign_sens_cpu() may assign a CPU with time-sensitive tasks: keep it second */
+    if (!sens_can_stay_on(p, last) ||
+        get_or_assign_sens_cpu(p, (const struct cpumask *)p->cpus_ptr) >= nr_cpus)
         return nr_cpus;
     cpuc = find_cpu_ctx(last);
     /* CPU-bound: ran for a slice since it last slept */
@@ -1985,16 +1986,16 @@ static __always_inline u32 rt_cpu_requeue(struct task_struct *p, struct task_ctx
         return last;
 
     now = scx_bpf_now();
-    shared = cpuc->rt_bound_pid != p->pid && now - cpuc->rt_bound_at < 4 * task_slice_ns;
-    cpuc->rt_bound_pid = p->pid;
-    cpuc->rt_bound_at = now;
+    shared = cpuc->sens_bound_pid != p->pid && now - cpuc->sens_bound_at < 4 * task_slice_ns;
+    cpuc->sens_bound_pid = p->pid;
+    cpuc->sens_bound_at = now;
     /* ENQ_LAST: dispatch() gave it the CPU, which would go idle without it */
-    if (!shared || (enq_flags & SCX_ENQ_LAST) || cpu_cls(last, p->pid) != CPU_RT)
+    if (!shared || (enq_flags & SCX_ENQ_LAST) || cpu_cls(last, p->pid) != CPU_SENS)
         return last;
-    return rt_cpu_elsewhere(p, last);
+    return sens_cpu_elsewhere(p, last);
 }
 
-static u32 pick_cpu_to_kick_for_rt(struct task_struct *p, u32 hint_cpu,
+static u32 pick_cpu_to_kick_for_sens(struct task_struct *p, u32 hint_cpu,
                         bool *is_idle, bool *can_kick)
 {
     const struct cpumask *allowed = (const struct cpumask *)p->cpus_ptr;
@@ -2007,7 +2008,7 @@ static u32 pick_cpu_to_kick_for_rt(struct task_struct *p, u32 hint_cpu,
     *is_idle = false;
     *can_kick = false;
 
-    cpu = get_or_assign_rt_cpu(p, allowed);
+    cpu = get_or_assign_sens_cpu(p, allowed);
     /* no assignment (no task context or cgroup): stay, rather than an invalid CPU */
     if (cpu >= nr_cpus) {
         cpu = scx_bpf_task_cpu(p);
@@ -2015,48 +2016,48 @@ static u32 pick_cpu_to_kick_for_rt(struct task_struct *p, u32 hint_cpu,
             cpu = bpf_cpumask_first(allowed);
     }
     if (cpu_released(cpu))
-        cpu = rt_cpu_elsewhere(p, cpu);
+        cpu = sens_cpu_elsewhere(p, cpu);
 
     cls = cpu_cls(cpu, p->pid);
 
     *is_idle = (cls == CPU_IDLING);
-    *can_kick = (cls == CPU_BK);
+    *can_kick = (cls == CPU_BG);
 
     return cpu;
 }
 #else
-static __always_inline bool rt_try_claim_cpu(u32 cpu, u32 pid, bool is_idle)
+static __always_inline bool sens_try_claim_cpu(u32 cpu, u32 pid, bool is_idle)
 {
     //struct cpu_ctx *cpuc = find_cpu_ctx(cpu);
     struct cpu_ctx *cpuc = bpf_map_lookup_elem(&cpu_ctx, &cpu);
     if (!cpuc) return false;
 
-    if (is_idle && __sync_fetch_and_add(&cpuc->bk_cnt_pending, 0))
+    if (is_idle && __sync_fetch_and_add(&cpuc->bg_cnt_pending, 0))
         return false;
 
     // Winner takes CPU. Loser must pick another CPU.
-    bool val = __sync_val_compare_and_swap(&cpuc->rt_claim_pid, 0, pid) == 0;
+    bool val = __sync_val_compare_and_swap(&cpuc->sens_claim_pid, 0, pid) == 0;
 
     if ( !val )
     {
-        log("\tpick_cpu_to_kick_for_rt: REJECTED by %u (locked by %u) %d", 1, cpu, cpuc->rt_claim_pid, pid);
+        log("\tpick_cpu_to_kick_for_sens: REJECTED by %u (locked by %u) %d", 1, cpu, cpuc->sens_claim_pid, pid);
     }
     else
     {
-        log("\tpick_cpu_to_kick_for_rt: ACCEPTED by %u (locked by %u)", 1, cpu, cpuc->rt_claim_pid);
+        log("\tpick_cpu_to_kick_for_sens: ACCEPTED by %u (locked by %u)", 1, cpu, cpuc->sens_claim_pid);
     }
 
     return val;
 }
 
 
-static __always_inline void rt_clear_claim(u32 cpu, u32 pid)
+static __always_inline void sens_clear_claim(u32 cpu, u32 pid)
 {
     struct cpu_ctx *cpuc = find_cpu_ctx(cpu);
     if (cpuc) 
     {
         // Clear only if this task owns the claim
-        u32 prev_pid = __sync_val_compare_and_swap(&cpuc->rt_claim_pid, pid, 0);
+        u32 prev_pid = __sync_val_compare_and_swap(&cpuc->sens_claim_pid, pid, 0);
     }
 }
 
@@ -2066,10 +2067,10 @@ static __always_inline u32 cpu_load_for_pick(u32 cpu)
 
     if ( !cpuc ) return 0;
 
-    u64 num_bk = __sync_fetch_and_add(&cpuc->bk_cnt, 0);
-    u64 num_rt = __sync_fetch_and_add(&cpuc->rt_cnt, 0);
+    u64 num_bg = __sync_fetch_and_add(&cpuc->bg_cnt, 0);
+    u64 num_sens = __sync_fetch_and_add(&cpuc->sens_cnt, 0);
 
-    return (u32) ( num_bk + num_rt );
+    return (u32) ( num_bg + num_sens );
 }
 
 
@@ -2077,7 +2078,7 @@ static __always_inline void set_flags_from_cls(enum cpu_runcls cls,
                                               bool *is_idle, bool *can_kick)
 {
     *is_idle  = (cls == CPU_IDLING);
-    *can_kick = (cls == CPU_BK);
+    *can_kick = (cls == CPU_BG);
 }
 
 static __always_inline s32 numa_node_for_cpu(u32 cpu)
@@ -2125,7 +2126,7 @@ static __always_inline u32 pick_coprime_stride(u32 n)
     return step; /* 1 if we failed to find one in a few tries */
 }
 
-struct rt_cpu_scan_ctx {
+struct sens_cpu_scan_ctx {
     const struct cpumask *allowed;
     s32 preferred_node;
     u32 local_only;
@@ -2135,15 +2136,15 @@ struct rt_cpu_scan_ctx {
     u32 idx;
     u32 step;
     u32 selected_idle;
-    u32 best_bk;
-    u32 best_rt;
-    u32 best_bk_load;
-    u32 best_rt_load;
+    u32 best_bg;
+    u32 best_sens;
+    u32 best_bg_load;
+    u32 best_sens_load;
 };
 
-static long scan_rt_cpu_cb(u32 unused, void *data)
+static long scan_sens_cpu_cb(u32 unused, void *data)
 {
-    struct rt_cpu_scan_ctx *ctx = data;
+    struct sens_cpu_scan_ctx *ctx = data;
     u32 idx = ctx->idx;
 
     if (bpf_cpumask_test_cpu((s32)idx, ctx->allowed) &&
@@ -2152,26 +2153,26 @@ static long scan_rt_cpu_cb(u32 unused, void *data)
         enum cpu_runcls cls = cpu_cls(idx, ctx->pid);
 
         if (cls == CPU_IDLING) {
-            if (rt_try_claim_cpu(idx, ctx->pid, true)) {
+            if (sens_try_claim_cpu(idx, ctx->pid, true)) {
                 ctx->selected_idle = idx;
                 return 1;
             }
-            if (ctx->best_rt == ctx->n)
-                ctx->best_rt = idx;
+            if (ctx->best_sens == ctx->n)
+                ctx->best_sens = idx;
         } else {
             u32 load = cpu_load_for_pick(idx);
 
-            if (cls == CPU_BK) {
-                if (load < ctx->best_bk_load ||
-                    (load == ctx->best_bk_load && idx == ctx->hint_cpu)) {
-                    ctx->best_bk = idx;
-                    ctx->best_bk_load = load;
+            if (cls == CPU_BG) {
+                if (load < ctx->best_bg_load ||
+                    (load == ctx->best_bg_load && idx == ctx->hint_cpu)) {
+                    ctx->best_bg = idx;
+                    ctx->best_bg_load = load;
                 }
             } else {
-                if (load < ctx->best_rt_load ||
-                    (load == ctx->best_rt_load && idx == ctx->hint_cpu)) {
-                    ctx->best_rt = idx;
-                    ctx->best_rt_load = load;
+                if (load < ctx->best_sens_load ||
+                    (load == ctx->best_sens_load && idx == ctx->hint_cpu)) {
+                    ctx->best_sens = idx;
+                    ctx->best_sens_load = load;
                 }
             }
         }
@@ -2188,33 +2189,33 @@ static long scan_rt_cpu_cb(u32 unused, void *data)
 }
 
 static __attribute__((noinline)) u32
-scan_rt_cpus(struct rt_cpu_scan_ctx *scan, bool *is_idle, bool *can_kick)
+scan_sens_cpus(struct sens_cpu_scan_ctx *scan, bool *is_idle, bool *can_kick)
 {
     const u32 n = scan->n;
 
-    bpf_loop(n, scan_rt_cpu_cb, scan, 0);
+    bpf_loop(n, scan_sens_cpu_cb, scan, 0);
 
     if (scan->selected_idle != n) {
         *is_idle = true;
         return scan->selected_idle;
     }
 
-    if (scan->best_bk != n &&
-        rt_try_claim_cpu(scan->best_bk, scan->pid, false)) {
-        set_flags_from_cls(CPU_BK, is_idle, can_kick);
-        return scan->best_bk;
+    if (scan->best_bg != n &&
+        sens_try_claim_cpu(scan->best_bg, scan->pid, false)) {
+        set_flags_from_cls(CPU_BG, is_idle, can_kick);
+        return scan->best_bg;
     }
 
-    if (scan->best_rt != n) {
-        set_flags_from_cls(CPU_RT, is_idle, can_kick);
-        return scan->best_rt;
+    if (scan->best_sens != n) {
+        set_flags_from_cls(CPU_SENS, is_idle, can_kick);
+        return scan->best_sens;
     }
 
     return n;
 }
 
 static __attribute__((noinline)) u32
-pick_cpu_to_kick_for_rt(struct task_struct *p, u32 hint_cpu,
+pick_cpu_to_kick_for_sens(struct task_struct *p, u32 hint_cpu,
                         bool *is_idle, bool *can_kick)
 {
     if (!is_idle || !can_kick)
@@ -2241,7 +2242,7 @@ pick_cpu_to_kick_for_rt(struct task_struct *p, u32 hint_cpu,
     u32 start = bpf_get_prandom_u32() % n;
     u32 step  = (n == 1) ? 0 : pick_coprime_stride(n);
     u32 cpu;
-    struct rt_cpu_scan_ctx scan = {
+    struct sens_cpu_scan_ctx scan = {
         .allowed = allowed,
         .preferred_node = preferred_node,
         .local_only = preferred_node != NUMA_NO_NODE,
@@ -2251,31 +2252,31 @@ pick_cpu_to_kick_for_rt(struct task_struct *p, u32 hint_cpu,
         .idx = start,
         .step = step,
         .selected_idle = n,
-        .best_bk = n,
-        .best_rt = n,
-        .best_bk_load = ~0u,
-        .best_rt_load = ~0u,
+        .best_bg = n,
+        .best_sens = n,
+        .best_bg_load = ~0u,
+        .best_sens_load = ~0u,
     };
 
     if (preferred_node != NUMA_NO_NODE) {
-        cpu = scan_rt_cpus(&scan, is_idle, can_kick);
+        cpu = scan_sens_cpus(&scan, is_idle, can_kick);
         if (cpu < n)
             return cpu;
 
         scan.local_only = false;
         scan.idx = start;
         scan.selected_idle = n;
-        scan.best_bk = n;
-        scan.best_rt = n;
-        scan.best_bk_load = ~0u;
-        scan.best_rt_load = ~0u;
+        scan.best_bg = n;
+        scan.best_sens = n;
+        scan.best_bg_load = ~0u;
+        scan.best_sens_load = ~0u;
     }
 
-    cpu = scan_rt_cpus(&scan, is_idle, can_kick);
+    cpu = scan_sens_cpus(&scan, is_idle, can_kick);
     if (cpu < n)
         return cpu;
 
-    log("pick_cpu_to_kick_for_rt: FOUND NOTHING for pid %d", 2, p->pid);
+    log("pick_cpu_to_kick_for_sens: FOUND NOTHING for pid %d", 2, p->pid);
 
     return nr_cpus;
 }
@@ -2292,54 +2293,56 @@ static void set_bypassed_at(struct task_struct *p, struct task_ctx *taskc)
 	taskc->bypassed_at = p->se.sum_exec_runtime ?: (u64)-1;
 }
 
-#if RT_VTIME
+#if SENS_VTIME
 /*
- * RT vtime for @used ns: by the task's weight and the hweight of its RT
- * cgroup, so RT cgroups share a CPU by cpu.weight. The factor is capped to
- * 1/RT_CHARGE_MIN..RT_CHARGE_MAX, so no task waits longer than about
- * RT_CHARGE_MIN * RT_CHARGE_MAX slices for its turn. Nice >= 0 and any
- * hweight give factors >= 1.
+ * vtime for @used ns: by the task's weight and the hweight of its
+ * time-sensitive cgroup, so time-sensitive cgroups share a CPU by cpu.weight.
+ * The factor is capped to 1/SENS_CHARGE_MIN..SENS_CHARGE_MAX, so no task waits
+ * longer than about SENS_CHARGE_MIN * SENS_CHARGE_MAX slices for its turn. Nice
+ * >= 0 and any hweight give factors >= 1.
  */
-static __always_inline u64 rt_charge_w(u64 used, u32 weight, u32 hweight)
+static __always_inline u64 sens_charge_w(u64 used, u32 weight, u32 hweight)
 {
     u64 c = used * 100 / (weight ?: 1) * HWEIGHT_ONE / (hweight ?: HWEIGHT_ONE);
 
-    if (c > used * RT_CHARGE_MAX)
-        return used * RT_CHARGE_MAX;
-    if (c < used / RT_CHARGE_MIN)
-        return used / RT_CHARGE_MIN;
+    if (c > used * SENS_CHARGE_MAX)
+        return used * SENS_CHARGE_MAX;
+    if (c < used / SENS_CHARGE_MIN)
+        return used / SENS_CHARGE_MIN;
     return c;
 }
 
-static __always_inline u64 rt_charge(struct task_struct *p, struct task_ctx *taskc, u64 used)
+static __always_inline u64 sens_charge(struct task_struct *p, struct task_ctx *taskc, u64 used)
 {
-    return rt_charge_w(used, p->scx.weight, taskc->rt_hweight);
+    return sens_charge_w(used, p->scx.weight, taskc->sens_hweight);
 }
 
 /*
- * Place @p on the RT vtime clock of @cpu, the vtime of the RT task that last
- * started there. Is @p behind the RT task that runs there now, with the time
- * that task ran so far charged? Then a waking @p may preempt it.
+ * Place @p on the vtime clock of @cpu, the vtime of the time-sensitive task
+ * that last started there. Is @p behind the time-sensitive task that runs there
+ * now, with the time that task ran so far charged? Then a waking @p may preempt
+ * it.
  *
- * A task from another CPU or from BK keeps its distance to the clock it came
- * from. The lag is bounded to one slice, as enqueue() does for BK tasks:
- * without the bound, a task that lags far behind, for example a new task next
- * to RT tasks that ran for minutes, stays ahead of the others for that long.
- * The lead is bounded to the largest charge of one slice. A boosted lock
- * holder gets the whole slice of credit: RT tasks wait for it.
+ * A task from another CPU or from background keeps its distance to the clock it
+ * came from. The lag is bounded to one slice, as enqueue() does for background
+ * tasks: without the bound, a task that lags far behind, for example a new task
+ * next to time-sensitive tasks that ran for minutes, stays ahead of the others
+ * for that long. The lead is bounded to the largest charge of one slice. A
+ * boosted lock holder gets the whole slice of credit: time-sensitive tasks wait
+ * for it.
  */
-static __always_inline bool rt_vtime_behind(struct task_struct *p, struct task_ctx *taskc,
+static __always_inline bool sens_vtime_behind(struct task_struct *p, struct task_ctx *taskc,
                                             u32 cpu, struct cpu_ctx *tgtc)
 {
-    u64 now_v = READ_ONCE(tgtc->rt_vtime_now);
-    u32 from = taskc->rt_vtime_cpu;
+    u64 now_v = READ_ONCE(tgtc->sens_vtime_now);
+    u32 from = taskc->sens_vtime_cpu;
 
     if (from != cpu) {
         struct cpu_ctx *fromc = from < nr_cpus ? find_cpu_ctx(from) : NULL;
-        s64 d = fromc ? (s64)(p->scx.dsq_vtime - READ_ONCE(fromc->rt_vtime_now)) : 0;
+        s64 d = fromc ? (s64)(p->scx.dsq_vtime - READ_ONCE(fromc->sens_vtime_now)) : 0;
 
         p->scx.dsq_vtime = now_v + d;
-        taskc->rt_vtime_cpu = cpu;
+        taskc->sens_vtime_cpu = cpu;
     }
     if (time_before(p->scx.dsq_vtime, now_v - task_slice_ns)
 #if LOCK_HINTING
@@ -2347,30 +2350,30 @@ static __always_inline bool rt_vtime_behind(struct task_struct *p, struct task_c
 #endif
         )
         p->scx.dsq_vtime = now_v - task_slice_ns;
-    else if (time_before(now_v + RT_CHARGE_MAX * task_slice_ns, p->scx.dsq_vtime))
-        p->scx.dsq_vtime = now_v + RT_CHARGE_MAX * task_slice_ns;
+    else if (time_before(now_v + SENS_CHARGE_MAX * task_slice_ns, p->scx.dsq_vtime))
+        p->scx.dsq_vtime = now_v + SENS_CHARGE_MAX * task_slice_ns;
 
-    u64 t0 = READ_ONCE(tgtc->rt_run_t0);
+    u64 t0 = READ_ONCE(tgtc->sens_run_t0);
     if (!t0)
         return false;
     u64 ran = time_delta(bpf_ktime_get_ns(), t0);
-    return time_before(p->scx.dsq_vtime, READ_ONCE(tgtc->rt_run_v0) +
-                       rt_charge_w(ran, READ_ONCE(tgtc->rt_run_w), READ_ONCE(tgtc->rt_run_hw)));
+    return time_before(p->scx.dsq_vtime, READ_ONCE(tgtc->sens_run_v0) +
+                       sens_charge_w(ran, READ_ONCE(tgtc->sens_run_w), READ_ONCE(tgtc->sens_run_hw)));
 }
 
 /*
- * Queue RT task @p for @cpu, which runs or has queued RT tasks: in its RT DSQ,
- * by vtime. dispatch() runs the lowest vtime next, once the local DSQ is
- * empty: never insert there behind @p's back, or RT tasks that take turns in
- * it starve the RT DSQ.
+ * Queue time-sensitive task @p for @cpu, which runs or has queued
+ * time-sensitive tasks: in its sens_dsq(), by vtime. dispatch() runs the lowest
+ * vtime next, once the local DSQ is empty: never insert there behind @p's back,
+ * or time-sensitive tasks that take turns in it starve the sens_dsq().
  */
-static __always_inline void rt_queue(struct task_struct *p, struct task_ctx *taskc, u32 cpu,
+static __always_inline void sens_queue(struct task_struct *p, struct task_ctx *taskc, u32 cpu,
                                      u64 enq_flags, bool preempt)
 {
 #if LOCK_HINTING
-    taskc->rt_queued_at = scx_bpf_now();
+    taskc->sens_queued_at = scx_bpf_now();
 #endif
-    scx_bpf_dsq_insert_vtime(p, rt_dsq(cpu), task_slice_ns, p->scx.dsq_vtime,
+    scx_bpf_dsq_insert_vtime(p, sens_dsq(cpu), task_slice_ns, p->scx.dsq_vtime,
                              enq_flags & ~(SCX_ENQ_HEAD | SCX_ENQ_PREEMPT));
     /* the CPU may have gone idle since the caller looked */
     scx_bpf_kick_cpu(cpu, preempt ? SCX_KICK_PREEMPT : SCX_KICK_IDLE);
@@ -2387,34 +2390,35 @@ static __always_inline u64 ran_ns(struct task_struct *p, struct task_ctx *taskc)
 }
 
 /*
- * Does RT task @prev keep the CPU over the queued head at @head_v? It does if
- * its slice ended and its vtime, with that slice charged, is not behind.
+ * Does time-sensitive task @prev keep the CPU over the queued head at @head_v?
+ * It does if its slice ended and its vtime, with that slice charged, is not
+ * behind.
  */
-static __always_inline bool rt_prev_keeps_cpu(struct task_struct *prev, u32 cpu, u64 head_v)
+static __always_inline bool sens_prev_keeps_cpu(struct task_struct *prev, u32 cpu, u64 head_v)
 {
     struct task_ctx *ptc;
     u64 prev_v;
 
-    /* it must still be runnable; kthreads are not ordered by RT vtime */
+    /* it must still be runnable; kthreads are not ordered by vtime */
     if (!prev || !(prev->scx.flags & SCX_TASK_QUEUED) || is_kthread(prev))
         return false;
 
     ptc = bpf_task_storage_get(&task_ctx, prev, 0, 0);
-    if (!ptc || !ptc->rt_class || counted_cpu(ptc) != cpu)
+    if (!ptc || !ptc->sens_class || counted_cpu(ptc) != cpu)
         return false;
 
     /* stopping() has not charged this slice yet */
-    prev_v = prev->scx.dsq_vtime + rt_charge(prev, ptc, ran_ns(prev, ptc));
+    prev_v = prev->scx.dsq_vtime + sens_charge(prev, ptc, ran_ns(prev, ptc));
     return !time_before(head_v, prev_v);
 }
 
 /*
- * Run the queued RT task with the lowest vtime. If @prev keeps the CPU,
- * dispatch nothing: its SCX_ENQ_LAST enqueue puts it back.
+ * Run the queued time-sensitive task with the lowest vtime. If @prev keeps the
+ * CPU, dispatch nothing: its SCX_ENQ_LAST enqueue puts it back.
  */
-static __always_inline bool rt_dispatch(u32 cpu, struct task_struct *prev)
+static __always_inline bool sens_dispatch(u32 cpu, struct task_struct *prev)
 {
-    u64 dsq = rt_dsq(cpu), head_v = 0;
+    u64 dsq = sens_dsq(cpu), head_v = 0;
     struct task_struct *q;
     bool found = false;
 
@@ -2428,7 +2432,7 @@ static __always_inline bool rt_dispatch(u32 cpu, struct task_struct *prev)
     if (!found)
         return false;
 
-    if (rt_prev_keeps_cpu(prev, cpu, head_v))
+    if (sens_prev_keeps_cpu(prev, cpu, head_v))
         return true;
     return ufs_dsq_move_to_local(dsq);
 }
@@ -2436,10 +2440,11 @@ static __always_inline bool rt_dispatch(u32 cpu, struct task_struct *prev)
 #if LOCK_HINTING
 /*
  * A boosted lock holder keeps its CPU until the boost ends, however long that
- * takes. Run an RT task here that waited RT_STEAL_NS for that CPU. Not sooner:
- * without an RT task there, the holder runs on as BK when the boost ends.
+ * takes. Run a time-sensitive task here that waited SENS_STEAL_NS for that CPU.
+ * Not sooner: without a time-sensitive task there, the holder runs on as
+ * background when the boost ends.
  */
-static __noinline int rt_steal_from_boosted(u32 cpu)
+static __noinline int sens_steal_from_boosted(u32 cpu)
 {
     struct cpu_ctx *cpuc = find_cpu_ctx(cpu);
     u64 now = scx_bpf_now();
@@ -2453,19 +2458,19 @@ static __noinline int rt_steal_from_boosted(u32 cpu)
         bool moved = false;
 
         if (c == cpu || !from || !READ_ONCE(from->pi_boost_cnt) ||
-            scx_bpf_dsq_nr_queued(rt_dsq(c)) <= 0)
+            scx_bpf_dsq_nr_queued(sens_dsq(c)) <= 0)
             continue;
-        bpf_for_each(scx_dsq, q, rt_dsq(c), 0) {
+        bpf_for_each(scx_dsq, q, sens_dsq(c), 0) {
             struct task_ctx *qctx = bpf_task_storage_get(&task_ctx, q, 0, 0);
 
             /* a queued holder waits for its own CPU */
             if (!qctx || qctx->pi_waiter_cnt ||
-                time_before(now, qctx->rt_queued_at + RT_STEAL_NS) ||
+                time_before(now, qctx->sens_queued_at + SENS_STEAL_NS) ||
                 !bpf_cpumask_test_cpu(cpu, q->cpus_ptr) ||
                 !scx_bpf_dsq_move(BPF_FOR_EACH_ITER, q, SCX_DSQ_LOCAL, 0))
                 continue;
             cnt_add(qctx, cpuc, cpu, true, q->pid);
-            rt_vtime_behind(q, qctx, cpu, cpuc);
+            sens_vtime_behind(q, qctx, cpu, cpuc);
             moved = true;
             break;
         }
@@ -2480,19 +2485,19 @@ static __noinline int rt_steal_from_boosted(u32 cpu)
 #if PIN_TASKS && !LOCK_HINTING && !DEBUG
 /* A valid assignment already identifies the destination. Claim a slot
  * once and use the prior occupancy to decide whether to compare vtime. */
-static __always_inline s32 try_wake_assigned_rt(struct task_struct *p,
+static __always_inline s32 try_wake_assigned_sens(struct task_struct *p,
                                                struct task_ctx *taskc)
 {
-    struct rt_task_assignment *asn;
+    struct sens_task_assignment *asn;
     struct cpu_ctx *target;
     u32 pid = p->pid;
     u32 cpu;
 
-    if (!taskc->rt_class || taskc->rt_cpu >= nr_cpus)
+    if (!taskc->sens_class || taskc->sens_cpu >= nr_cpus)
         return -1;
 
     /* A rebalance may have changed the assignment while we slept. */
-    asn = bpf_map_lookup_elem(&rt_task_assignments, &pid);
+    asn = bpf_map_lookup_elem(&sens_task_assignments, &pid);
     if (!asn)
         return -1;
     cpu = asn->cpu;
@@ -2506,21 +2511,21 @@ static __always_inline s32 try_wake_assigned_rt(struct task_struct *p,
 
     u64 flags = SCX_ENQ_CPU_SELECTED;
     u64 previous = cnt_add(taskc, target, cpu, true, pid);
-#if RT_VTIME
-    bool behind = rt_vtime_behind(p, taskc, cpu, target);
+#if SENS_VTIME
+    bool behind = sens_vtime_behind(p, taskc, cpu, target);
 #endif
-    taskc->rt_cpu = cpu;
+    taskc->sens_cpu = cpu;
     taskc->sel_cpu = nr_cpus;
-    stat_inc(STAT_DIRECT_RT);
-#if RT_VTIME
+    stat_inc(STAT_DIRECT_SENS);
+#if SENS_VTIME
     if (previous) {
-        rt_queue(p, taskc, cpu, 0, behind);
+        sens_queue(p, taskc, cpu, 0, behind);
         return cpu;
     }
 #endif
     if (!previous)
         flags |= SCX_ENQ_HEAD | SCX_ENQ_PREEMPT;
-    /* starvation guard: queue behind starved local BK tasks */
+    /* starvation guard: queue behind starved local background tasks */
     if (target->guard_no_head)
         flags &= ~SCX_ENQ_HEAD;
     scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, task_slice_ns, flags);
@@ -2541,7 +2546,7 @@ static __always_inline bool reuse_worker_cpu(struct task_struct *p, u32 last,
     stat_inc(STAT_WQ_HINT);
 
     struct cpu_ctx *target = find_cpu_ctx(last);
-    if (!target || target->rt_assigned_cnt || target->rt_cnt ||
+    if (!target || target->sens_assigned_cnt || target->sens_cnt ||
         !bpf_cpumask_test_cpu(last, p->cpus_ptr))
         return false;
 
@@ -2556,7 +2561,7 @@ static __always_inline bool reuse_worker_cpu(struct task_struct *p, u32 last,
 }
 #endif
 
-/* kernel threads skip the RT CPU assignment and run on their own CPU's local DSQ */
+/* kernel threads skip the time-sensitive CPU assignment and run on their own CPU's local DSQ */
 static __always_inline s32 kthread_select_cpu(struct task_struct *p,
                                               struct task_ctx *taskc,
                                               s32 prev_cpu, u64 wake_flags)
@@ -2582,9 +2587,10 @@ static __always_inline s32 kthread_select_cpu(struct task_struct *p,
 }
 
 /*
- * A woken kernel thread preempts whatever runs, RT tasks included. A requeued one (its slice
- * ended) preempts only BK work; on an RT CPU it queues behind the RT tasks, so it cannot keep
- * pushing them aside.
+ * A woken kernel thread preempts whatever runs, time-sensitive tasks included.
+ * A requeued one (its slice ended) preempts only background work; on a
+ * time-sensitive CPU it queues behind the time-sensitive tasks, so it cannot
+ * keep pushing them aside.
  */
 static __always_inline void kthread_enqueue(struct task_struct *p,
                                             struct task_ctx *taskc,
@@ -2596,7 +2602,7 @@ static __always_inline void kthread_enqueue(struct task_struct *p,
 #if WEIGHTED_FALLBACK_DSQ
     taskc->fallback_weighted = 0;
 #endif
-    if ((enq_flags & SCX_ENQ_WAKEUP) || cpu_cls((u32)cpu, p->pid) == CPU_BK)
+    if ((enq_flags & SCX_ENQ_WAKEUP) || cpu_cls((u32)cpu, p->pid) == CPU_BG)
         enq_flags |= SCX_ENQ_HEAD | SCX_ENQ_PREEMPT;
 
     /* The CPU has already picked idle. Inserting the last runnable
@@ -2610,22 +2616,23 @@ static __always_inline void kthread_enqueue(struct task_struct *p,
 /*
  * Starvation guard
  *
- * UFS starves BK tasks while RT tasks keep every CPU busy. sched_ext does not
- * allow that: if a runnable task has not been picked for 30 s, the kernel
- * watchdog ejects the scheduler. The watchdog only checks when a task was last
- * picked (p->scx.runnable_at), not whether it made progress.
+ * UFS starves background tasks while time-sensitive tasks keep every CPU busy.
+ * sched_ext does not allow that: if a runnable task has not been picked for 30
+ * s, the kernel watchdog ejects the scheduler. The watchdog only checks when a
+ * task was last picked (p->scx.runnable_at), not whether it made progress.
  *
  * So the guard "touches" a starved task: it lets the task be picked and takes
  * the CPU away again before the task runs any of its own code. That resets the
  * watchdog clock, but the task cannot take a lock or do any work.
  *
- * Finding them: a BPF timer runs every 5 s and looks for BK tasks that have
- * been runnable for starve_guard_ms (default 10 s), so each one is touched
+ * Finding them: a BPF timer runs every 5 s and looks for background tasks that
+ * have been runnable for starve_guard_ms (default 10 s), so each one is touched
  * within about 15 s.
  *  - Tasks in the cgroup and fallback DSQs are moved to the head of a CPU's
  *    local DSQ with SCX_ENQ_PREEMPT and marked starve_touch (guard_scan_dsq()).
  *  - Tasks already in a local DSQ cannot be moved. The timer sets guard_no_head
- *    on that CPU instead, so RT tasks queue behind them rather than ahead.
+ *    on that CPU instead, so time-sensitive tasks queue behind them rather than
+ *    ahead.
  *
  * The touch: when the task is picked, running() kicks its own CPU
  * (guard_touch()). The kick takes effect right after the switch: it empties the
@@ -2683,35 +2690,35 @@ static __always_inline void guard_touch(struct task_ctx *taskc, u32 cpu)
     scx_bpf_kick_cpu(cpu, SCX_KICK_PREEMPT);
 }
 
-static __always_inline void bk_local_inc(struct task_ctx *taskc,
+static __always_inline void bg_local_inc(struct task_ctx *taskc,
                                          struct cpu_ctx *cpuc, u32 cpu)
 {
-    if (taskc->bk_local)
+    if (taskc->bg_local)
         return;
-    taskc->bk_local = 1;
-    taskc->bk_local_cpu = cpu;
-    if (__sync_fetch_and_add(&cpuc->bk_local_nr, 1) == 0)
-        cpuc->bk_local_since = scx_bpf_now();
+    taskc->bg_local = 1;
+    taskc->bg_local_cpu = cpu;
+    if (__sync_fetch_and_add(&cpuc->bg_local_nr, 1) == 0)
+        cpuc->bg_local_since = scx_bpf_now();
 }
 
 /* left the local DSQ select_cpu() put it in; returns whether the guard flagged that CPU */
-static __always_inline bool bk_local_dec(struct task_ctx *taskc)
+static __always_inline bool bg_local_dec(struct task_ctx *taskc)
 {
     struct cpu_ctx *lc;
     bool flagged;
 
-    if (!taskc->bk_local)
+    if (!taskc->bg_local)
         return false;
-    taskc->bk_local = 0;
+    taskc->bg_local = 0;
 
-    lc = find_cpu_ctx(taskc->bk_local_cpu);
+    lc = find_cpu_ctx(taskc->bg_local_cpu);
     if (!lc)
         return false;
 
     flagged = lc->guard_no_head;
-    u32 old = __sync_fetch_and_sub(&lc->bk_local_nr, 1);
+    u32 old = __sync_fetch_and_sub(&lc->bg_local_nr, 1);
     if (old == 0)
-        __sync_fetch_and_add(&lc->bk_local_nr, 1);
+        __sync_fetch_and_add(&lc->bg_local_nr, 1);
     else if (old == 1)
         lc->guard_no_head = 0;
     return flagged;
@@ -2727,7 +2734,7 @@ static __always_inline void guard_forget(struct task_ctx *taskc)
         if (c)
             cnt_dec_pending(c, taskc->starve_cpu, 0, 0);
     }
-    bk_local_dec(taskc);
+    bg_local_dec(taskc);
 }
 
 static __always_inline s32 guard_pick_cpu(struct task_struct *p)
@@ -2760,7 +2767,7 @@ s32 BPF_STRUCT_OPS(select_cpu, struct task_struct *p, s32 prev_cpu, u64 wake_fla
         return kthread_select_cpu(p, taskc, prev_cpu, wake_flags);
 
 #if PIN_TASKS && !LOCK_HINTING && !DEBUG
-    s32 assigned = try_wake_assigned_rt(p, taskc);
+    s32 assigned = try_wake_assigned_sens(p, taskc);
     if (assigned >= 0)
         return assigned;
 #endif
@@ -2771,10 +2778,10 @@ s32 BPF_STRUCT_OPS(select_cpu, struct task_struct *p, s32 prev_cpu, u64 wake_fla
     cgrp = scx_bpf_task_cgroup(p);
     cgc = find_cgrp_ctx(cgrp);
 
-    u8 rt_class = taskc->rt_class;
+    u8 sens_class = taskc->sens_class;
 
-    // IF this is the RT class
-    if (rt_class)
+    // IF this is the time-sensitive class
+    if (sens_class)
     {
         if ( taskc->last_cpu != nr_cpus && taskc->last_cpu != prev_cpu )
         {
@@ -2783,7 +2790,7 @@ s32 BPF_STRUCT_OPS(select_cpu, struct task_struct *p, s32 prev_cpu, u64 wake_fla
 
 
         bool can_kick = false;
-        taskc->sel_cpu = pick_cpu_to_kick_for_rt(p, prev_cpu, &is_idle, &can_kick);
+        taskc->sel_cpu = pick_cpu_to_kick_for_sens(p, prev_cpu, &is_idle, &can_kick);
         taskc->sel_cls = cpu_cls(taskc->sel_cpu, p->pid);
 
         log("\tselect_cpu: setting SEL CPU %d for pid %d (cls=%u)", 2, taskc->sel_cpu, p->pid, (u32)taskc->sel_cls);
@@ -2807,36 +2814,36 @@ s32 BPF_STRUCT_OPS(select_cpu, struct task_struct *p, s32 prev_cpu, u64 wake_fla
                 pi_block_preempt =
                     __sync_fetch_and_add(&tgtc->pi_boost_cnt, 0) > 0;
 #endif
-                #if RT_VTIME
-                /* on the CPU's clock even when it is idle or runs BK */
-                is_behind = rt_vtime_behind(p, taskc, tgt, tgtc);
+                #if SENS_VTIME
+                /* on the CPU's clock even when it is idle or runs background */
+                is_behind = sens_vtime_behind(p, taskc, tgt, tgtc);
                 if ( !is_idle && !can_kick )
                 {
 
-                    log("\tselect_cpu: pid %d cpu %u behind=%d (dsq_vtime=%llu)", cgc->rt_class, p->pid, tgt, is_behind, p->scx.dsq_vtime);
+                    log("\tselect_cpu: pid %d cpu %u behind=%d (dsq_vtime=%llu)", cgc->sens_class, p->pid, tgt, is_behind, p->scx.dsq_vtime);
                 }
                 #endif
                 
                 cnt_add(taskc, tgtc, tgt, true, p->pid);
             }
 
-            u64 rt_flags = SCX_ENQ_CPU_SELECTED;
+            u64 sens_flags = SCX_ENQ_CPU_SELECTED;
             /* a waking task that is behind may preempt (not on re-enqueue) */
             if (is_idle || can_kick || (is_behind && !pi_block_preempt))
-                rt_flags = rt_flags | SCX_ENQ_HEAD | SCX_ENQ_PREEMPT;
-            /* starvation guard: queue behind starved local BK tasks */
+                sens_flags = sens_flags | SCX_ENQ_HEAD | SCX_ENQ_PREEMPT;
+            /* starvation guard: queue behind starved local background tasks */
             if (tgtc && tgtc->guard_no_head)
-                rt_flags &= ~SCX_ENQ_HEAD;
+                sens_flags &= ~SCX_ENQ_HEAD;
 
-#if RT_VTIME
+#if SENS_VTIME
             if (tgtc && !is_idle && !can_kick)
-                rt_queue(p, taskc, tgt, 0, is_behind && !pi_block_preempt);
+                sens_queue(p, taskc, tgt, 0, is_behind && !pi_block_preempt);
             else
 #endif
-            scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | tgt, task_slice_ns, rt_flags);
+            scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | tgt, task_slice_ns, sens_flags);
 
             #if !PIN_TASKS
-                rt_clear_claim(tgt, p->pid);
+                sens_clear_claim(tgt, p->pid);
             #endif
 
             if ( is_idle )
@@ -2872,12 +2879,12 @@ s32 BPF_STRUCT_OPS(select_cpu, struct task_struct *p, s32 prev_cpu, u64 wake_fla
 		struct cpu_ctx *cpuc = find_cpu_ctx(cpu);
 		enum cpu_runcls cls = cpu_cls(cpu, 0);
 
-		if ( cpuc && cls != CPU_RT )
+		if ( cpuc && cls != CPU_SENS )
 		{
 			cnt_inc_pending(cpuc, cpu);
 
 			cls = cpu_cls(cpu, 0);
-			if ( cls != CPU_RT )
+			if ( cls != CPU_SENS )
 			{
 				set_bypassed_at(p, taskc);
 				stat_inc(STAT_LOCAL);
@@ -2885,7 +2892,7 @@ s32 BPF_STRUCT_OPS(select_cpu, struct task_struct *p, s32 prev_cpu, u64 wake_fla
                 taskc->fallback_weighted = 0;
 #endif
 				scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, SCX_SLICE_DFL, 0);
-				bk_local_inc(taskc, cpuc, cpu);	/* starvation guard */
+				bg_local_inc(taskc, cpuc, cpu);	/* starvation guard */
             }
 			else
 			{
@@ -2909,7 +2916,7 @@ s32 BPF_STRUCT_OPS(select_cpu, struct task_struct *p, s32 prev_cpu, u64 wake_fla
     // return scx_bpf_select_cpu_dfl(p, prev_cpu, wake_flags, &is_idle);
 }
 
-/* Kernel threads and RT tasks have their own paths. Only background
+/* Kernel threads and time-sensitive tasks have their own paths. Only background
  * tasks with a restricted CPU mask use the fallback queues. */
 static __always_inline bool uses_fallback(const struct task_struct *p)
 {
@@ -2969,7 +2976,7 @@ static bool dispatch_partition(u32 cpu, struct cpu_ctx *cpuc)
      * the foreground goes away, or while draining a mixed workload. */
     u32 round = cpuc->fallback_round;
     u32 first = round >> 1;
-    if (cpuc->rt_assigned_cnt && fallback_groups == 1)
+    if (cpuc->sens_assigned_cnt && fallback_groups == 1)
         first = (round & 15) ? cpu : round >> 4;
     int i;
 
@@ -2983,10 +2990,10 @@ static bool dispatch_partition(u32 cpu, struct cpu_ctx *cpuc)
 
         if (!scx_bpf_dsq_nr_queued(id))
             continue;
-        if (cpu_cls(cpu, 0) == CPU_RT)
+        if (cpu_cls(cpu, 0) == CPU_SENS)
             return false;
         cnt_inc_pending(cpuc, cpu);
-        if (cpu_cls(cpu, 0) != CPU_RT && ufs_dsq_move_to_local(id)) {
+        if (cpu_cls(cpu, 0) != CPU_SENS && ufs_dsq_move_to_local(id)) {
             cpuc->fallback_round = round + 1;
             return true;
         }
@@ -3021,7 +3028,7 @@ static __always_inline void guard_scan_dsq(u64 dsq_id)
             continue;
 
         taskc = bpf_task_storage_get(&task_ctx, p, 0, 0);
-        if (!taskc || taskc->rt_class)
+        if (!taskc || taskc->sens_class)
             continue;
 
         cpu = guard_pick_cpu(p);
@@ -3055,12 +3062,12 @@ static int starve_guard_timerfn(void *map, int *key, struct guard_timer_val *val
     u64 guard_ns = (u64)starve_guard_ms * 1000 * 1000;
     u32 i;
 
-    /* BK tasks in local DSQs: let them get ahead of RT tasks, see above */
+    /* background tasks in local DSQs: let them get ahead of time-sensitive tasks, see above */
     bpf_for(i, 0, nr_cpus) {
         struct cpu_ctx *cpuc = find_cpu_ctx(i);
 
-        if (cpuc && cpuc->bk_local_nr &&
-            now - cpuc->bk_local_since >= guard_ns)
+        if (cpuc && cpuc->bg_local_nr &&
+            now - cpuc->bg_local_since >= guard_ns)
             cpuc->guard_no_head = 1;
     }
 
@@ -3133,9 +3140,9 @@ void BPF_STRUCT_OPS(enqueue, struct task_struct *p, u64 enq_flags)
         leave_fallback(taskc, cgc);
 #endif
 
-    u8 rt_class = taskc->rt_class;
+    u8 sens_class = taskc->sens_class;
 
-    if (rt_class)
+    if (sens_class)
     {
         const struct cpumask *allowed = (const struct cpumask *)p->cpus_ptr;
 
@@ -3148,20 +3155,20 @@ void BPF_STRUCT_OPS(enqueue, struct task_struct *p, u64 enq_flags)
         {
             tgt = taskc->sel_cpu;
             is_idle  = (cls == CPU_IDLING);
-            can_kick = (cls == CPU_BK);
+            can_kick = (cls == CPU_BG);
         }
         else
         {
 #if PIN_TASKS
             if (!(enq_flags & SCX_ENQ_WAKEUP))
-                tgt = rt_cpu_requeue(p, taskc, enq_flags);
+                tgt = sens_cpu_requeue(p, taskc, enq_flags);
 #endif
             if (tgt >= nr_cpus)
-                tgt = pick_cpu_to_kick_for_rt(p, taskc->last_cpu, &is_idle, &can_kick);
+                tgt = pick_cpu_to_kick_for_sens(p, taskc->last_cpu, &is_idle, &can_kick);
             cls = cpu_cls(tgt, p->pid);
 #if PIN_TASKS
             is_idle  = (cls == CPU_IDLING);
-            can_kick = (cls == CPU_BK);
+            can_kick = (cls == CPU_BG);
 #endif
             taskc->sel_cls = cls;
         }
@@ -3175,13 +3182,13 @@ void BPF_STRUCT_OPS(enqueue, struct task_struct *p, u64 enq_flags)
         bool is_behind = false;
         if (tgtc)
         {
-            #if RT_VTIME
-            /* on the CPU's clock even when it is idle or runs BK */
-            is_behind = rt_vtime_behind(p, taskc, tgt, tgtc);
+            #if SENS_VTIME
+            /* on the CPU's clock even when it is idle or runs background */
+            is_behind = sens_vtime_behind(p, taskc, tgt, tgtc);
             if ( !is_idle && !can_kick )
             {
 
-                log("\tenqueue: pid %d cpu %u behind=%d (dsq_vtime=%llu)", cgc->rt_class, p->pid, tgt, is_behind, p->scx.dsq_vtime);
+                log("\tenqueue: pid %d cpu %u behind=%d (dsq_vtime=%llu)", cgc->sens_class, p->pid, tgt, is_behind, p->scx.dsq_vtime);
             }
             #endif
 
@@ -3189,42 +3196,42 @@ void BPF_STRUCT_OPS(enqueue, struct task_struct *p, u64 enq_flags)
         }
         
         // Task direct enqueue 
-        u64 rt_flags = enq_flags | SCX_ENQ_CPU_SELECTED;// | SCX_ENQ_HEAD; //| SCX_ENQ_PREEMPT;
+        u64 sens_flags = enq_flags | SCX_ENQ_CPU_SELECTED;// | SCX_ENQ_HEAD; //| SCX_ENQ_PREEMPT;
 
         if ( is_idle || can_kick )
-            rt_flags = rt_flags | SCX_ENQ_HEAD | SCX_ENQ_PREEMPT;
+            sens_flags = sens_flags | SCX_ENQ_HEAD | SCX_ENQ_PREEMPT;
         else if ( is_behind ) {
             /*
              * A task that was just preempted or used up its slice must not
              * preempt in turn, or two behind tasks preempt each other forever.
              * Only a waking task may preempt.
              */
-            rt_flags = rt_flags | SCX_ENQ_HEAD;
+            sens_flags = sens_flags | SCX_ENQ_HEAD;
             if (enq_flags & SCX_ENQ_WAKEUP)
-                rt_flags = rt_flags | SCX_ENQ_PREEMPT;
+                sens_flags = sens_flags | SCX_ENQ_PREEMPT;
         }
-        /* starvation guard: queue behind starved local BK tasks */
+        /* starvation guard: queue behind starved local background tasks */
         if (tgtc && tgtc->guard_no_head)
-            rt_flags &= ~SCX_ENQ_HEAD;
+            sens_flags &= ~SCX_ENQ_HEAD;
         
 #if WEIGHTED_FALLBACK_DSQ
         taskc->fallback_weighted = 0;
 #endif
-#if RT_VTIME
-        /* SCX_ENQ_LAST: dispatch() let @p keep the CPU (rt_dispatch()) */
+#if SENS_VTIME
+        /* SCX_ENQ_LAST: dispatch() let @p keep the CPU (sens_dispatch()) */
         if (tgtc && !is_idle && !can_kick && !(enq_flags & SCX_ENQ_LAST))
-            rt_queue(p, taskc, tgt, enq_flags, is_behind && (enq_flags & SCX_ENQ_WAKEUP));
+            sens_queue(p, taskc, tgt, enq_flags, is_behind && (enq_flags & SCX_ENQ_WAKEUP));
         else
 #endif
-        scx_bpf_dsq_insert( p, SCX_DSQ_LOCAL_ON | tgt, task_slice_ns, rt_flags );
+        scx_bpf_dsq_insert( p, SCX_DSQ_LOCAL_ON | tgt, task_slice_ns, sens_flags );
 
         #if !PIN_TASKS
-            rt_clear_claim( tgt, p->pid );
+            sens_clear_claim( tgt, p->pid );
         #endif
 
         if ( is_idle )
         {
-            log("\tenqueue: direct kick IDLE CPU %d for pid %d", cgc->rt_class, tgt, p->pid);
+            log("\tenqueue: direct kick IDLE CPU %d for pid %d", cgc->sens_class, tgt, p->pid);
             scx_bpf_kick_cpu(tgt, SCX_KICK_IDLE);
         }
         /* ENQ_LAST: this CPU already picked idle, make it dispatch again */
@@ -3232,7 +3239,7 @@ void BPF_STRUCT_OPS(enqueue, struct task_struct *p, u64 enq_flags)
             scx_bpf_kick_cpu(tgt, SCX_KICK_IDLE);
         else if ( can_kick || is_behind )
         {
-            //log("\tenqueue: direct kick PREEMPT CPU %d for pid %d ", /*cgc->rt_class*/2, tgt, p->pid);
+            //log("\tenqueue: direct kick PREEMPT CPU %d for pid %d ", /*cgc->sens_class*/2, tgt, p->pid);
             //scx_bpf_kick_cpu(tgt, SCX_KICK_PREEMPT);
         }
     }
@@ -3252,8 +3259,8 @@ void BPF_STRUCT_OPS(enqueue, struct task_struct *p, u64 enq_flags)
 
 #if WEIGHTED_FALLBACK_DSQ
             u64 tvtime = p->scx.dsq_vtime;
-            #if RT_ACTIVE_CHECK
-            u64 slice = cpuc && cpu_rt_active(cpuc) ? BK_ACTIVE_SLICE_NS : task_slice_ns;
+            #if SENS_ACTIVE_CHECK
+            u64 slice = cpuc && cpu_sens_active(cpuc) ? BG_ACTIVE_SLICE_NS : task_slice_ns;
             #else
             u64 slice = task_slice_ns;
             #endif
@@ -3271,8 +3278,8 @@ void BPF_STRUCT_OPS(enqueue, struct task_struct *p, u64 enq_flags)
             /* A wake can be handled on a remote waker. Partition only
              * a local short-slice requeue under foreground contention.
              * Track competing groups even if ineligible themselves. */
-            bool local = cpuc && cpuc->rt_assigned_cnt &&
-                         slice == BK_ACTIVE_SLICE_NS &&
+            bool local = cpuc && cpuc->sens_assigned_cnt &&
+                         slice == BG_ACTIVE_SLICE_NS &&
                          !(enq_flags & SCX_ENQ_WAKEUP) &&
                          p->nr_cpus_allowed > 1 &&
                          cgc->nr_runnable <= p->nr_cpus_allowed &&
@@ -3298,7 +3305,7 @@ void BPF_STRUCT_OPS(enqueue, struct task_struct *p, u64 enq_flags)
         if (time_before(tvtime, cgc->tvtime_now - task_slice_ns))
             tvtime = cgc->tvtime_now - task_slice_ns;
 
-        log("\tenqueue: NOT A DIRECT ENQUEUE ON CPU %d for pid %d on cgid %llu with slice %llu", cgc->rt_class, tgt, p->pid, cgid, task_slice_ns);
+        log("\tenqueue: NOT A DIRECT ENQUEUE ON CPU %d for pid %d on cgid %llu with slice %llu", cgc->sens_class, tgt, p->pid, cgid, task_slice_ns);
 
         // Credit once per DSQ residency
         increment_enq_count( taskc, cgc, cgid );
@@ -3311,7 +3318,7 @@ void BPF_STRUCT_OPS(enqueue, struct task_struct *p, u64 enq_flags)
         scx_bpf_dsq_insert_vtime(p, cgrp->kn->id, task_slice_ns, tvtime, enq_flags);
     }
 
-    log("\tenqueue: enqueue task %d (cgid %llu, q=%d) slice=%llu enq_count=%llu", cgc->rt_class, p->pid, cgrp->kn->id,
+    log("\tenqueue: enqueue task %d (cgid %llu, q=%d) slice=%llu enq_count=%llu", cgc->sens_class, p->pid, cgrp->kn->id,
         scx_bpf_dsq_nr_queued(cgrp->kn->id), cgrp_slice_ns, cgc->enq_count);
 
 out_release:
@@ -3328,13 +3335,14 @@ out_release:
 
 /*
  * Add @delta to the active children's weight in @pcgc, for child @cgc.
- * RT children count in rt_weight_sum, too. The caller holds cgv_tree_lock.
+ * time-sensitive children count in sens_weight_sum, too. The caller holds
+ * cgv_tree_lock.
  */
 static __always_inline void add_child_weight(struct cgrp_ctx *pcgc, struct cgrp_ctx *cgc, s64 delta)
 {
     pcgc->child_weight_sum += delta;
-    if (cgc->rt_class)
-        pcgc->rt_weight_sum += delta;
+    if (cgc->sens_class)
+        pcgc->sens_weight_sum += delta;
 }
 
 /*
@@ -3439,8 +3447,8 @@ void BPF_STRUCT_OPS(runnable, struct task_struct *p, u64 enq_flags)
 
 #if DEBUG
     struct cgrp_ctx *cgc = find_cgrp_ctx(cgrp);
-    u8 rt_class = cgc ? cgc->rt_class : 0;
-    log("\trunnable: pid %d comm %s rt_class=%u", rt_class, p->pid, p->comm, rt_class);
+    u8 sens_class = cgc ? cgc->sens_class : 0;
+    log("\trunnable: pid %d comm %s sens_class=%u", sens_class, p->pid, p->comm, sens_class);
 #endif
     update_active_weight_sums(cgrp, true);
     bpf_cgroup_release(cgrp);
@@ -3459,18 +3467,18 @@ void BPF_STRUCT_OPS(running, struct task_struct *p)
     u32 cpu = bpf_get_smp_processor_id();
     cpuc = find_cpu_ctx(cpu);
 
-    if (cpuc && cpuc->rt_claim_pid == p->pid)
+    if (cpuc && cpuc->sens_claim_pid == p->pid)
     {
         // Sometimes a process goes straight from select_cpu to running, skipping enqueue.
         // In that case, we need to clear the claim here.
         #if !PIN_TASKS
-            rt_clear_claim(cpu, p->pid);
+            sens_clear_claim(cpu, p->pid);
         #endif    
     }
 
     u64 cgid = cgrp->kn->id;
     struct task_ctx *taskc = bpf_task_storage_get(&task_ctx, p, 0, 0);
-    u8 rt_class = taskc ? taskc->rt_class : 0;
+    u8 sens_class = taskc ? taskc->sens_class : 0;
 
     if (taskc) {
         taskc->last_cpu = cpu;
@@ -3480,40 +3488,40 @@ void BPF_STRUCT_OPS(running, struct task_struct *p)
             fallback_vtime_now = p->scx.dsq_vtime;
 #endif
 
-        /* starvation guard: touch a task the timer moved, or a BK task leaving a flagged CPU */
-        bool guard_flagged = bk_local_dec(taskc);
-        if (taskc->starve_touch || (guard_flagged && !rt_class))
+        /* starvation guard: touch a task the timer moved, or a background task leaving a flagged CPU */
+        bool guard_flagged = bg_local_dec(taskc);
+        if (taskc->starve_touch || (guard_flagged && !sens_class))
             guard_touch(taskc, cpu);
         
         if (counted_cpu(taskc) == nr_cpus)
         {
-            cnt_add(taskc, cpuc, cpu, rt_class, p->pid);
-            /* kthread_enqueue() does not take a pending BK slot */
+            cnt_add(taskc, cpuc, cpu, sens_class, p->pid);
+            /* kthread_enqueue() does not take a pending background slot */
             if (!is_kthread(p))
                 cnt_dec_pending(cpuc, cpu, p->pid, cgid);
         }
 
 #if LOCK_HINTING
-        if (taskc->pi_waiter_cnt && taskc->rt_class &&
-            !taskc->cgrp_rt_class)
+        if (taskc->pi_waiter_cnt && taskc->sens_class &&
+            !taskc->cgrp_sens_class)
             pi_boost_inc(taskc, cpu, p->pid);
 #endif
 
 #if DEBUG || SHARED_FOREGROUND || WEIGHTED_FALLBACK_DSQ
         taskc->run_start_exec_ns = p->se.sum_exec_runtime;
 #endif
-#if RT_VTIME
-        /* the RT vtime clock: the task that starts, the lowest queued (rt_dispatch());
-         * kthreads are not ordered by RT vtime */
-        if (cpuc && rt_class && !is_kthread(p)) {
-            if (time_before(cpuc->rt_vtime_now, p->scx.dsq_vtime))
-                WRITE_ONCE(cpuc->rt_vtime_now, p->scx.dsq_vtime);
-            WRITE_ONCE(cpuc->rt_run_v0, p->scx.dsq_vtime);
-            WRITE_ONCE(cpuc->rt_run_w, p->scx.weight);
-            WRITE_ONCE(cpuc->rt_run_hw, taskc->rt_hweight);
-            WRITE_ONCE(cpuc->rt_run_t0, bpf_ktime_get_ns());
+#if SENS_VTIME
+        /* the vtime clock: the task that starts, the lowest queued (sens_dispatch());
+         * kthreads are not ordered by vtime */
+        if (cpuc && sens_class && !is_kthread(p)) {
+            if (time_before(cpuc->sens_vtime_now, p->scx.dsq_vtime))
+                WRITE_ONCE(cpuc->sens_vtime_now, p->scx.dsq_vtime);
+            WRITE_ONCE(cpuc->sens_run_v0, p->scx.dsq_vtime);
+            WRITE_ONCE(cpuc->sens_run_w, p->scx.weight);
+            WRITE_ONCE(cpuc->sens_run_hw, taskc->sens_hweight);
+            WRITE_ONCE(cpuc->sens_run_t0, bpf_ktime_get_ns());
         } else if (cpuc) {
-            WRITE_ONCE(cpuc->rt_run_t0, 0);
+            WRITE_ONCE(cpuc->sens_run_t0, 0);
         }
 #endif
     } else {
@@ -3524,25 +3532,25 @@ void BPF_STRUCT_OPS(running, struct task_struct *p)
 
     if (cgc) 
     {
-        if (rt_class)
+        if (sens_class)
         {
             task_running_stat( p, taskc, cgid, cgc );
 #if LOCK_HINTING
-            if (!cgc->rt_class && p->scx.slice < task_slice_ns)
+            if (!cgc->sens_class && p->scx.slice < task_slice_ns)
                 p->scx.slice = task_slice_ns;
 #endif
         }
         else
         {
             cgrp_running_stat( cgid, cgc, cpuc );
-            #if RT_ACTIVE_CHECK
+            #if SENS_ACTIVE_CHECK
             /* A direct wake or migration can bring a longer slice here. */
-            if (cpuc && cpu_rt_active(cpuc) && p->scx.slice > BK_ACTIVE_SLICE_NS &&
+            if (cpuc && cpu_sens_active(cpuc) && p->scx.slice > BG_ACTIVE_SLICE_NS &&
                 uses_fallback(p)) {
-                p->scx.slice = BK_ACTIVE_SLICE_NS;
+                p->scx.slice = BG_ACTIVE_SLICE_NS;
 #if WEIGHTED_FALLBACK_DSQ
                 if (taskc)
-                    taskc->fallback_slice_ns = BK_ACTIVE_SLICE_NS;
+                    taskc->fallback_slice_ns = BG_ACTIVE_SLICE_NS;
 #endif
             }
             #endif
@@ -3567,10 +3575,11 @@ void BPF_STRUCT_OPS(running, struct task_struct *p)
 /*
  * Self-demotion
  *
- * A task that moves itself to a BK cgroup does so inside its cgroup.procs
- * write, holding cgroup_mutex and cgroup_threadgroup_rwsem. As BK it would
- * starve under RT saturation with these held and block every fork(), exit()
- * and cgroup write (the PostgreSQL extension does this: SET task_tier, §5.3).
+ * A task that moves itself to a background cgroup does so inside its
+ * cgroup.procs write, holding cgroup_mutex and cgroup_threadgroup_rwsem. As
+ * background it would starve under time-sensitive saturation with these held
+ * and block every fork(), exit() and cgroup write (the PostgreSQL extension
+ * does this: SET task_tier, §5.3).
  *
  * So it keeps its class (cgmove_hold) until the fexit below sees the write
  * return. The new class then applies in stopping() only when the task blocks
@@ -3583,7 +3592,7 @@ void BPF_STRUCT_OPS(running, struct task_struct *p)
 #define PF_EXITING		0x00000004
 #define SIGNAL_GROUP_EXIT	0x00000004
 
-/* RT waiters boosting the task (lock hints) */
+/* time-sensitive waiters boosting the task (lock hints) */
 static __always_inline u32 pi_waiters(struct task_ctx *taskc)
 {
 #if LOCK_HINTING
@@ -3596,7 +3605,7 @@ static __always_inline u32 pi_waiters(struct task_ctx *taskc)
 static __always_inline bool cgmove_self_demotion(struct task_struct *p,
                                                  struct task_ctx *taskc)
 {
-    return taskc->rt_class && !taskc->cgrp_rt_class && !pi_waiters(taskc) &&
+    return taskc->sens_class && !taskc->cgrp_sens_class && !pi_waiters(taskc) &&
            (void *)bpf_get_current_task_btf() == (void *)p;
 }
 
@@ -3631,24 +3640,24 @@ static __always_inline void cgmove_apply(struct task_struct *p,
 
     taskc->cgmove_hold = 0;
     if (!pi_waiters(taskc))
-        taskc->rt_class = taskc->cgrp_rt_class;
+        taskc->sens_class = taskc->cgrp_sens_class;
     stat_inc(STAT_SELF_DEMOTE_RELEASE);
 }
 
-/* vtime for @used ns; RT tasks of an RT cgroup also by its hweight (rt_charge()) */
+/* vtime for @used ns; time-sensitive tasks of a time-sensitive cgroup also by its hweight (sens_charge()) */
 static __always_inline u64 task_charge(struct task_struct *p, struct task_ctx *taskc,
                                        struct cgroup *cgrp, struct cgrp_ctx *cgc,
-                                       int rt_class, u64 used)
+                                       int sens_class, u64 used)
 {
-#if RT_VTIME
-    if (rt_class && cgrp && cgc && cgc->rt_class && !is_kthread(p)) {
+#if SENS_VTIME
+    if (sens_class && cgrp && cgc && cgc->sens_class && !is_kthread(p)) {
         cgrp_refresh_hweight(cgrp, cgc);
-        taskc->rt_hweight = cgc->rt_hweight;
-        return rt_charge(p, taskc, used);
+        taskc->sens_hweight = cgc->sens_hweight;
+        return sens_charge(p, taskc, used);
     }
-    taskc->rt_hweight = 0;
-    if (!rt_class)
-        taskc->rt_vtime_cpu = nr_cpus;	/* BK vtime: off every RT clock */
+    taskc->sens_hweight = 0;
+    if (!sens_class)
+        taskc->sens_vtime_cpu = nr_cpus;	/* background vtime: off every clock */
 #endif
     return used * 100 / p->scx.weight;
 }
@@ -3663,7 +3672,7 @@ void BPF_STRUCT_OPS(stopping, struct task_struct *p, bool runnable)
     struct cpu_ctx *cpuc = find_cpu_ctx(cpu);
 
 
-    int rt_class = 0;
+    int sens_class = 0;
     taskc = bpf_task_storage_get(&task_ctx, p, 0, 0);
     if (!taskc) {
         scx_bpf_error("task_ctx lookup failed");
@@ -3675,7 +3684,7 @@ void BPF_STRUCT_OPS(stopping, struct task_struct *p, bool runnable)
 
     u64 cgid = cgrp ? cgrp->kn->id : 0;
 
-    rt_class = taskc->rt_class;
+    sens_class = taskc->sens_class;
 
     /* starvation guard: a touch is not charged, the kick zeroed the slice */
     bool touched = taskc->starve_touch;
@@ -3683,7 +3692,7 @@ void BPF_STRUCT_OPS(stopping, struct task_struct *p, bool runnable)
 
     u64 charged_slice = task_slice_ns;
 #if WEIGHTED_FALLBACK_DSQ
-    bool weighted = taskc->fallback_weighted && cgc && !cgc->rt_class;
+    bool weighted = taskc->fallback_weighted && cgc && !cgc->sens_class;
     /* Direct wakes can receive a short slice without visiting a weighted DSQ. */
     if (taskc->fallback_slice_ns)
         charged_slice = taskc->fallback_slice_ns;
@@ -3696,7 +3705,7 @@ void BPF_STRUCT_OPS(stopping, struct task_struct *p, bool runnable)
     /* SCX_ENQ_PREEMPT clears the victim's remaining slice. On shared
      * foreground CPUs a wakeup can interrupt a very short run, so cap
      * that charge at the actual execution time since running(). */
-    if (!p->scx.slice && cpuc && cpuc->rt_assigned_cnt > 1) {
+    if (!p->scx.slice && cpuc && cpuc->sens_assigned_cnt > 1) {
         u64 elapsed = p->se.sum_exec_runtime - taskc->run_start_exec_ns;
 
         if (elapsed < used)
@@ -3707,17 +3716,17 @@ void BPF_STRUCT_OPS(stopping, struct task_struct *p, bool runnable)
 #if WEIGHTED_FALLBACK_DSQ
     /* Pinned fallback tasks carry the cgroup weight directly. */
     if (weighted) {
-        /* a short BK slice ends at the tick: charge the time it ran */
+        /* a short background slice ends at the tick: charge the time it ran */
         if (!touched)
             used = p->se.sum_exec_runtime - taskc->run_start_exec_ns;
         p->scx.dsq_vtime += used * HWEIGHT_ONE / (cgc->hweight ?: 1);
     } else {
-        p->scx.dsq_vtime += task_charge(p, taskc, cgrp, cgc, rt_class, used);
+        p->scx.dsq_vtime += task_charge(p, taskc, cgrp, cgc, sens_class, used);
     }
     taskc->fallback_weighted = 0;
     taskc->fallback_slice_ns = 0;
 #else
-    p->scx.dsq_vtime += task_charge(p, taskc, cgrp, cgc, rt_class, used);
+    p->scx.dsq_vtime += task_charge(p, taskc, cgrp, cgc, sens_class, used);
 #endif
 
 	if (cgc && taskc->bypassed_at)
@@ -3733,9 +3742,9 @@ void BPF_STRUCT_OPS(stopping, struct task_struct *p, bool runnable)
 log_and_out:
 /* Clear per-CPU current cgid only on sleep so select_cpu can consider this CPU again */
 
-#if RT_VTIME
+#if SENS_VTIME
     if (cpuc)
-        WRITE_ONCE(cpuc->rt_run_t0, 0);	/* no RT task runs here until the next running() */
+        WRITE_ONCE(cpuc->sens_run_t0, 0);	/* no time-sensitive task runs here until the next running() */
 #endif
     if ( taskc )
     {
@@ -3746,11 +3755,11 @@ log_and_out:
 
         if ( cnt_cpu < nr_cpus && cnt_cpu != cpu )
         {
-            log("\tstopping: ERROR, counted on cpu %d != cpu (%d) for pid %d!!!", rt_class, cnt_cpu, cpu, p->pid);
+            log("\tstopping: ERROR, counted on cpu %d != cpu (%d) for pid %d!!!", sens_class, cnt_cpu, cpu, p->pid);
         }
 
 #if LOCK_HINTING
-        /* after the count: see pi_set_task_rt() */
+        /* after the count: see pi_set_task_sens() */
         pi_boost_dec(taskc, p->pid);
 #endif
     }
@@ -3762,22 +3771,22 @@ log_and_out:
 #if DEBUG
     u64 delta = taskc ? ( p->se.sum_exec_runtime - taskc->run_start_exec_ns ) : 0;
 
-    if ( delta > 500000 && !rt_class )
+    if ( delta > 500000 && !sens_class )
     {
-        log("\tstopping: WARNING, pid %d on cpu %d comm %s ran %llu ns", rt_class, p->pid, cpu, p->comm, delta);
+        log("\tstopping: WARNING, pid %d on cpu %d comm %s ran %llu ns", sens_class, p->pid, cpu, p->comm, delta);
     }
 
     if ( !runnable )
     {
-        log("\tstopping: cpu %d sleep pid %d comm %s (cur_cgid cleared, ran %llu ns)", rt_class, cpu, p->pid, p->comm, delta);
+        log("\tstopping: cpu %d sleep pid %d comm %s (cur_cgid cleared, ran %llu ns)", sens_class, cpu, p->pid, p->comm, delta);
     }
     else if (p->scx.slice > 0)
     {
-        log("\tstopping: preempt pid %d comm %s on cpu %d (slice_left=%u, ran %llu ns)", rt_class, p->pid, p->comm, cpu, p->scx.slice, delta);
+        log("\tstopping: preempt pid %d comm %s on cpu %d (slice_left=%u, ran %llu ns)", sens_class, p->pid, p->comm, cpu, p->scx.slice, delta);
     }
     else
     {
-        log("\tstopping: timeslice/yield pid %d comm %s on cpu %d (ran %llu ns)", rt_class, p->pid, p->comm, cpu, delta);
+        log("\tstopping: timeslice/yield pid %d comm %s on cpu %d (ran %llu ns)", sens_class, p->pid, p->comm, cpu, delta);
     }
 #endif 
 }
@@ -3866,14 +3875,14 @@ inline static void try_stash_node( u64 cgid, struct cgrp_ctx *cgc, struct bpf_rb
     /* it may replace the node of a cgroup_init() that just ran */
     cgv_node->gen = READ_ONCE( cgc->node_gen );
     cgv_node = bpf_kptr_xchg(&cgc->node, cgv_node);
-    log("\tdispatch: STASHING node for cgid %llu on cpu %d", cgc->rt_class, cgid, cpu );
+    log("\tdispatch: STASHING node for cgid %llu on cpu %d", cgc->sens_class, cgid, cpu );
 
     u64 enq_count =__sync_fetch_and_add( &cgc->enq_count, 0 );
     u32 qsz  = scx_bpf_dsq_nr_queued( cgid );
 
     if ( ( enq_count > 0 || qsz > 0 ) && 0 == __sync_val_compare_and_swap( &cgc->queued, 0, 1 ) ) // Race condition with enqueue, we must undo the stash!
     {
-        log("\tdispatch: RACE-CONDITION with enqueue, undoing STASH cgid %llu on cpu %d (qsz=%u)", cgc->rt_class, cgid, cpu, qsz);
+        log("\tdispatch: RACE-CONDITION with enqueue, undoing STASH cgid %llu on cpu %d (qsz=%u)", cgc->sens_class, cgid, cpu, qsz);
 
         struct cgv_node *back = bpf_kptr_xchg(&cgc->node, NULL);
         if ( back )
@@ -3891,8 +3900,8 @@ inline static void try_stash_node( u64 cgid, struct cgrp_ctx *cgc, struct bpf_rb
     if ( cgv_node ) bpf_obj_drop( cgv_node );
 }
 
-/* nodes that a dispatch() has taken off the BK tree and not put back yet */
-static u32 bk_nodes_out;
+/* nodes that a dispatch() has taken off the background tree and not put back yet */
+static u32 bg_nodes_out;
 
 static bool try_pick_next_cgroup(u64 *cgidp, struct bpf_rb_root *cgv_tree, s32 cpu, struct cpu_ctx *cpuc)
 {
@@ -3907,14 +3916,14 @@ static bool try_pick_next_cgroup(u64 *cgidp, struct bpf_rb_root *cgv_tree, s32 c
 
     rb_node = bpf_rbtree_first(cgv_tree);
     if (!rb_node) {
-        bool out = bk_nodes_out;
+        bool out = bg_nodes_out;
 
         bpf_spin_unlock(&cgv_tree_lock);
         stat_inc(STAT_PNC_NO_CGRP);
         /* its cgroup may have work: look again once this CPU is idle */
         if (out)
             scx_bpf_kick_cpu(cpu, SCX_KICK_IDLE);
-        if ( cpu < NR_CPUS_LOG ) log("\t\ttry_pick_next_cgroup: no cgroup found (is RT tree %d)", (&cgv_tree_rt == cgv_tree) ? 1 : 0, &cgv_tree_rt == cgv_tree);
+        if ( cpu < NR_CPUS_LOG ) log("\t\ttry_pick_next_cgroup: no cgroup found (is time-sensitive tree %d)", (&cgv_tree_sens == cgv_tree) ? 1 : 0, &cgv_tree_sens == cgv_tree);
         return true;
     }
 
@@ -3928,7 +3937,7 @@ static bool try_pick_next_cgroup(u64 *cgidp, struct bpf_rb_root *cgv_tree, s32 c
     cgv_node = container_of(rb_node, struct cgv_node, rb_node);
     cgid = cgv_node->cgid;
     gen = cgv_node->gen;
-    __sync_fetch_and_add(&bk_nodes_out, 1);
+    __sync_fetch_and_add(&bg_nodes_out, 1);
     bpf_spin_unlock(&cgv_tree_lock);
 
     cgrp = bpf_cgroup_from_id(cgid);
@@ -3938,10 +3947,10 @@ static bool try_pick_next_cgroup(u64 *cgidp, struct bpf_rb_root *cgv_tree, s32 c
     if (!cgrp || !cgc || gen != READ_ONCE(cgc->node_gen))
     {
         stat_inc(STAT_PNC_GONE);
-        log("\t\ttry_pick_next_cgroup: !cgrp || !cgc (is RT tree %d)", (&cgv_tree_rt == cgv_tree) ? 1 : 0, &cgv_tree_rt == cgv_tree);
+        log("\t\ttry_pick_next_cgroup: !cgrp || !cgc (is time-sensitive tree %d)", (&cgv_tree_sens == cgv_tree) ? 1 : 0, &cgv_tree_sens == cgv_tree);
 
         bpf_obj_drop( cgv_node );
-        __sync_fetch_and_sub(&bk_nodes_out, 1);
+        __sync_fetch_and_sub(&bg_nodes_out, 1);
         if (cgrp) bpf_cgroup_release(cgrp);
 
         return true;
@@ -3950,14 +3959,14 @@ static bool try_pick_next_cgroup(u64 *cgidp, struct bpf_rb_root *cgv_tree, s32 c
     /* Only unrestricted background tasks enter a per-cgroup DSQ.
      * A sibling's affinity is not a valid filter for the whole queue.
      * move_to_local checks each task's current mask before migration.
-     * RT placement uses each task's mask too (assign_rt_cpu()).
+     * time-sensitive placement uses each task's mask too (assign_sens_cpu()).
      */
     enum cpu_runcls cls = cpu_cls(cpu, 0);
-    if ( cls == CPU_RT )
+    if ( cls == CPU_SENS )
     {
         bpf_spin_lock(&cgv_tree_lock);
         bpf_rbtree_add(cgv_tree, &cgv_node->rb_node, cgv_node_less);
-        __sync_fetch_and_sub(&bk_nodes_out, 1);
+        __sync_fetch_and_sub(&bg_nodes_out, 1);
         bpf_spin_unlock(&cgv_tree_lock);
 
         bpf_cgroup_release(cgrp);
@@ -3967,13 +3976,13 @@ static bool try_pick_next_cgroup(u64 *cgidp, struct bpf_rb_root *cgv_tree, s32 c
     cnt_inc_pending(cpuc, cpu);
 
     cls = cpu_cls(cpu, 0);
-    if ( cls == CPU_RT )
+    if ( cls == CPU_SENS )
     {
         cnt_dec_pending(cpuc, cpu, 0, cgid);
 
         bpf_spin_lock(&cgv_tree_lock);
         bpf_rbtree_add(cgv_tree, &cgv_node->rb_node, cgv_node_less);
-        __sync_fetch_and_sub(&bk_nodes_out, 1);
+        __sync_fetch_and_sub(&bg_nodes_out, 1);
         bpf_spin_unlock(&cgv_tree_lock);
 
         bpf_cgroup_release(cgrp);
@@ -3984,7 +3993,7 @@ static bool try_pick_next_cgroup(u64 *cgidp, struct bpf_rb_root *cgv_tree, s32 c
 
     if (ufs_dsq_move_to_local(cgid))
     {
-        if ( cpu < NR_CPUS_LOG ) log("\t\ttry_pick_next_cgroup: ufs_dsq_move_to_local(%llu, %d) SUCCEEDED (is RT tree %d) (enq_count=%llu)", cgc->rt_class, cgid, cpu, &cgv_tree_rt == cgv_tree, enq_count);
+        if ( cpu < NR_CPUS_LOG ) log("\t\ttry_pick_next_cgroup: ufs_dsq_move_to_local(%llu, %d) SUCCEEDED (is time-sensitive tree %d) (enq_count=%llu)", cgc->sens_class, cgid, cpu, &cgv_tree_sens == cgv_tree, enq_count);
 
         if (cpuc)
         {
@@ -3995,16 +4004,16 @@ static bool try_pick_next_cgroup(u64 *cgidp, struct bpf_rb_root *cgv_tree, s32 c
     {
         cnt_dec_pending(cpuc, cpu, 0, cgid);
 
-        if ( cpu < NR_CPUS_LOG ) log("\t\ttry_pick_next_cgroup: ufs_dsq_move_to_local(%llu, %d) FAILED (is RT tree %d) (enq_count=%llu)", cgc->rt_class, cgid, cpu, &cgv_tree_rt == cgv_tree, enq_count);
+        if ( cpu < NR_CPUS_LOG ) log("\t\ttry_pick_next_cgroup: ufs_dsq_move_to_local(%llu, %d) FAILED (is time-sensitive tree %d) (enq_count=%llu)", cgc->sens_class, cgid, cpu, &cgv_tree_sens == cgv_tree, enq_count);
 
         if ( enq_count == 0 )
         {
             // TRUE-EMPTY: remove & stash if it’s still the same head
             stat_inc(STAT_PNC_EMPTY);
 
-            log("\tdispatch: TRUE EMPTY for cgid %llu on cpu %d", cgc->rt_class, cgid, cpu );
+            log("\tdispatch: TRUE EMPTY for cgid %llu on cpu %d", cgc->sens_class, cgid, cpu );
             try_stash_node( cgid, cgc, cgv_tree, cgv_node, cpu );
-            __sync_fetch_and_sub(&bk_nodes_out, 1);
+            __sync_fetch_and_sub(&bg_nodes_out, 1);
 
             bpf_cgroup_release(cgrp);
 
@@ -4019,7 +4028,7 @@ static bool try_pick_next_cgroup(u64 *cgidp, struct bpf_rb_root *cgv_tree, s32 c
         bpf_spin_lock(&cgv_tree_lock);
         cgv_node->cvtime += cgrp_slice_ns * HWEIGHT_ONE / (cgc->hweight ?: 1);
         bpf_rbtree_add(cgv_tree, &cgv_node->rb_node, cgv_node_less);
-        __sync_fetch_and_sub(&bk_nodes_out, 1);
+        __sync_fetch_and_sub(&bg_nodes_out, 1);
         bpf_spin_unlock(&cgv_tree_lock);
         
         bpf_cgroup_release(cgrp);
@@ -4047,14 +4056,14 @@ static bool try_pick_next_cgroup(u64 *cgidp, struct bpf_rb_root *cgv_tree, s32 c
     cgrp_cap_budget(cgv_node, cgc); 
 
     bpf_rbtree_add(cgv_tree, &cgv_node->rb_node, cgv_node_less);
-    __sync_fetch_and_sub(&bk_nodes_out, 1);
+    __sync_fetch_and_sub(&bg_nodes_out, 1);
 
     bpf_spin_unlock(&cgv_tree_lock);
 
     *cgidp = cgid;
     stat_inc(STAT_PNC_NEXT);
 
-    log("\tdispatch: try_pick_next_cgroup picked new cgroup %llu! for cpu %d (tree sizes rt=%u bk=%u)", cgc->rt_class, cgid, cpu, cls_get_rt(), cls_get_bk());
+    log("\tdispatch: try_pick_next_cgroup picked new cgroup %llu! for cpu %d (tree sizes sens=%u bg=%u)", cgc->sens_class, cgid, cpu, cls_get_sens(), cls_get_bg());
     
     bpf_cgroup_release(cgrp);
 
@@ -4115,8 +4124,8 @@ void BPF_STRUCT_OPS(dispatch, s32 cpu, struct task_struct *prev)
             /* the boost is over, or a local queue holds it: the slot is done */
             if (!boosted || where == PI_HOLDER_LOCAL)
                 __sync_val_compare_and_swap(slot, pid_to_pull, 0);
-            /* only a holder in a BK queue needs the pull */
-            if (!boosted || where != PI_HOLDER_BK) {
+            /* only a holder in a background queue needs the pull */
+            if (!boosted || where != PI_HOLDER_BG) {
                 bpf_task_release(owner_task);
                 continue;
             }
@@ -4188,8 +4197,8 @@ void BPF_STRUCT_OPS(dispatch, s32 cpu, struct task_struct *prev)
 
                             pi_boost_inc(owner_ctx, dst_cpu, pid_to_pull);
                             cnt_inc_pending(dstc, dst_cpu);
-                            dstc->cur_bk_cgid = cgid_to_pull;
-                            dstc->cur_bk_at = now;
+                            dstc->cur_bg_cgid = cgid_to_pull;
+                            dstc->cur_bg_at = now;
                             pulled = true;
                             stat_inc(STAT_LOCK_HINT_DISPATCH_BOOST);
 
@@ -4221,64 +4230,64 @@ void BPF_STRUCT_OPS(dispatch, s32 cpu, struct task_struct *prev)
     // --- END BYPASS ---
 #endif
 
-#if RT_VTIME
-    /* not by rt_cnt: cgroup_move() and an ending boost take the count of a queued task */
+#if SENS_VTIME
+    /* not by sens_cnt: cgroup_move() and an ending boost take the count of a queued task */
 #if LOCK_HINTING
-    if (READ_ONCE(pi_nr_boosted) && rt_steal_from_boosted(cpu))
+    if (READ_ONCE(pi_nr_boosted) && sens_steal_from_boosted(cpu))
         return;
 #endif
-    if (rt_dispatch(cpu, prev))
+    if (sens_dispatch(cpu, prev))
         return;
 #endif
 
-    if (!cpuc->cur_bk_cgid)
+    if (!cpuc->cur_bg_cgid)
         goto pick_next_cgroup;
 
     enum cpu_runcls cls = cpu_cls(cpu, 0);
-    if ( cls == CPU_RT )
+    if ( cls == CPU_SENS )
     {
         stat_inc(STAT_CNS_GONE);
 
-        log("\tdispatch: CANCELLED on CPU %d as it is running RT (last BK %llu at %llu)", 0, cpu, cpuc->cur_bk_cgid, cpuc->cur_bk_at);
+        log("\tdispatch: CANCELLED on CPU %d as it is running time-sensitive (last background %llu at %llu)", 0, cpu, cpuc->cur_bg_cgid, cpuc->cur_bg_at);
         return;
     }
 
     /*
-     * RT-active fast path: skip the heavy "keep cgroup" and cvtime debt
+     * time-sensitive fast path: skip the heavy "keep cgroup" and cvtime debt
      * paths that take cgv_tree_lock. Just reset and go straight to a
-     * single-shot BK dispatch attempt.
+     * single-shot background dispatch attempt.
      */
-    #if RT_ACTIVE_CHECK
-    if ( cpu_rt_active(cpuc) )
+    #if SENS_ACTIVE_CHECK
+    if ( cpu_sens_active(cpuc) )
         goto pick_next_cgroup;
     #endif
 
-    if ( time_before(now, cpuc->cur_bk_at + cgrp_slice_ns) ) {
+    if ( time_before(now, cpuc->cur_bg_at + cgrp_slice_ns) ) {
 
-        cgrp = bpf_cgroup_from_id(cpuc->cur_bk_cgid);
+        cgrp = bpf_cgroup_from_id(cpuc->cur_bg_cgid);
         if (cgrp) {
             cgc = bpf_cgrp_storage_get(&cgrp_ctx, cgrp, 0, 0);
         }
 
-        /* If current is BK and *any* RT is pending, try RT first. */
-        if ( cgrp && cgc && cgc->rt_class == 0 ) 
+        /* If current is background and any time-sensitive task waits, try those first. */
+        if ( cgrp && cgc && cgc->sens_class == 0 ) 
         {
-            log("\tdispatch: Should we stay on same CPU %d for cgroup %llu with rt=%llu", 0, cpu, cpuc->cur_bk_cgid, cls_get_rt());
+            log("\tdispatch: Should we stay on same CPU %d for cgroup %llu with sens=%llu", 0, cpu, cpuc->cur_bg_cgid, cls_get_sens());
 
             bpf_cgroup_release( cgrp );
             goto pick_next_cgroup;
         }
         
-        if (ufs_dsq_move_to_local(cpuc->cur_bk_cgid)) {
+        if (ufs_dsq_move_to_local(cpuc->cur_bg_cgid)) {
             stat_inc(STAT_CNS_KEEP);
 
-            log("\tdispatch: ufs_dsq_move_to_local(%llu, %d) SUCCEEDED in KEEP path", 0, cpuc->cur_bk_cgid, cpu);
+            log("\tdispatch: ufs_dsq_move_to_local(%llu, %d) SUCCEEDED in KEEP path", 0, cpuc->cur_bg_cgid, cpu);
 
             if ( cgrp )
             {
-                cgrp_dispatch_stat( cpuc->cur_bk_cgid, cgc, cpuc );
+                cgrp_dispatch_stat( cpuc->cur_bg_cgid, cgc, cpuc );
 
-                log("\tdispatch: staying on same CPU %d for cgroup %llu", 0, cpu, cpuc->cur_bk_cgid);
+                log("\tdispatch: staying on same CPU %d for cgroup %llu", 0, cpu, cpuc->cur_bg_cgid);
 
                 bpf_cgroup_release(cgrp);
             }
@@ -4294,7 +4303,7 @@ void BPF_STRUCT_OPS(dispatch, s32 cpu, struct task_struct *prev)
 
         if ( cgrp )
         {
-            log("\tdispatch: cannot stay on CPU %d as it is empty for cgroup %llu", 0, cpu, cpuc->cur_bk_cgid);
+            log("\tdispatch: cannot stay on CPU %d as it is empty for cgroup %llu", 0, cpu, cpuc->cur_bg_cgid);
 
             bpf_cgroup_release(cgrp);
 
@@ -4311,7 +4320,7 @@ void BPF_STRUCT_OPS(dispatch, s32 cpu, struct task_struct *prev)
     * The current cgroup is expiring. It was already charged a full slice.
     * Calculate the actual usage and accumulate the delta.
     */
-    cgrp = bpf_cgroup_from_id(cpuc->cur_bk_cgid);
+    cgrp = bpf_cgroup_from_id(cpuc->cur_bg_cgid);
     if (!cgrp) {
         stat_inc(STAT_CNS_GONE);
         goto pick_next_cgroup;
@@ -4319,7 +4328,7 @@ void BPF_STRUCT_OPS(dispatch, s32 cpu, struct task_struct *prev)
 
     cgc = bpf_cgrp_storage_get(&cgrp_ctx, cgrp, 0, 0);
     if (cgc) {
-		s64 delta = now - cpuc->cur_bk_at - cgrp_slice_ns;
+		s64 delta = now - cpuc->cur_bg_at - cgrp_slice_ns;
 
 		bpf_spin_lock(&cgv_tree_lock);
 		/* keep the dividends positive, BPF division is unsigned */
@@ -4339,8 +4348,8 @@ void BPF_STRUCT_OPS(dispatch, s32 cpu, struct task_struct *prev)
     bpf_cgroup_release( cgrp );
 
 pick_next_cgroup:
-    cpuc->cur_bk_at = now;
-    cpuc->cur_bk_cgid = 0;
+    cpuc->cur_bg_at = now;
+    cpuc->cur_bg_cgid = 0;
 
 #if LOCAL_PARTITIONS
     if (dispatch_partition(cpu, cpuc))
@@ -4349,12 +4358,12 @@ pick_next_cgroup:
 	if ( scx_bpf_dsq_nr_queued(FALLBACK_DSQ) > 0 )
 	{
 		enum cpu_runcls cls = cpu_cls(cpu, 0);
-		if ( cls != CPU_RT )
+		if ( cls != CPU_SENS )
 		{
 			cnt_inc_pending(cpuc, cpu);
 
 			cls = cpu_cls(cpu, 0);
-			if ( cls != CPU_RT )
+			if ( cls != CPU_SENS )
 			{
 				if (ufs_dsq_move_to_local(FALLBACK_DSQ)) {
 					return;
@@ -4367,17 +4376,17 @@ pick_next_cgroup:
 
 #endif
 
-    if ( cls_get_bk() != 0 )
+    if ( cls_get_bg() != 0 )
     {
         if ( cpu < NR_CPUS_LOG )
-            log("\tdispatch: pick_next_cgroup trying to move BK to local (size %u) on cpu %d", 0, cls_get_bk(), cpu);
+            log("\tdispatch: pick_next_cgroup trying to move background to local (size %u) on cpu %d", 0, cls_get_bg(), cpu);
 
-        #if RT_ACTIVE_CHECK
-        bpf_repeat(cpu_rt_active(cpuc) ? 2 : CGROUP_MAX_RETRIES) {
+        #if SENS_ACTIVE_CHECK
+        bpf_repeat(cpu_sens_active(cpuc) ? 2 : CGROUP_MAX_RETRIES) {
         #else
         bpf_repeat(CGROUP_MAX_RETRIES) {
         #endif
-            if (try_pick_next_cgroup( &cpuc->cur_bk_cgid, &cgv_tree_bk, cpu, cpuc )) {
+            if (try_pick_next_cgroup( &cpuc->cur_bg_cgid, &cgv_tree_bg, cpu, cpuc )) {
                 return;
             }
         }
@@ -4396,7 +4405,7 @@ pick_next_cgroup:
     */
     if ( cpu < NR_CPUS_LOG )
     {
-        log("\t\t\tdispatch: pick_next_cgroup failed for cpu %d!!! (tree sizes rt=%u bk=%u)", 0, cpu, cls_get_rt(), cls_get_bk());
+        log("\t\t\tdispatch: pick_next_cgroup failed for cpu %d!!! (tree sizes sens=%u bg=%u)", 0, cpu, cls_get_sens(), cls_get_bg());
 
         stat_inc(STAT_PNC_FAIL);
     }
@@ -4424,12 +4433,12 @@ s32 BPF_STRUCT_OPS(init_task, struct task_struct *p,
     taskc->last_cpu         = nr_cpus;
     taskc->slept_exec_ns    = p->se.sum_exec_runtime;
     taskc->enq_cgid         = 0;
-    taskc->rt_cpu           = nr_cpus;
+    taskc->sens_cpu           = nr_cpus;
     taskc->cgmove_hold      = 0;
     taskc->starve_touch     = 0;
-    taskc->bk_local         = 0;
+    taskc->bg_local         = 0;
     taskc->starve_cpu       = nr_cpus;
-    taskc->bk_local_cpu     = nr_cpus;
+    taskc->bg_local_cpu     = nr_cpus;
 #if LOCK_HINTING
     taskc->pi_boosted_cpu   = nr_cpus;
     taskc->pi_waiter_cnt    = 0;
@@ -4439,29 +4448,29 @@ s32 BPF_STRUCT_OPS(init_task, struct task_struct *p,
     taskc->fallback_slice_ns = 0;
     taskc->fallback_weighted = 0;
 #endif
-#if RT_VTIME
-    taskc->rt_hweight       = 0;
-    taskc->rt_vtime_cpu     = nr_cpus;
+#if SENS_VTIME
+    taskc->sens_hweight       = 0;
+    taskc->sens_vtime_cpu     = nr_cpus;
 #endif
 
     if (!(cgc = find_cgrp_ctx(args->cgroup)))
         return -ENOENT;
 
-    taskc->cgrp_rt_class = task_base_rt_class(p, cgc->rt_class);
-    taskc->rt_class = taskc->cgrp_rt_class;
+    taskc->cgrp_sens_class = task_base_sens_class(p, cgc->sens_class);
+    taskc->sens_class = taskc->cgrp_sens_class;
 
     #if DEBUG
         char cg_name_buf[32] = {};
         bpf_probe_read_kernel(&cg_name_buf, sizeof(cg_name_buf), args->cgroup->kn->name);
-        log("\tinit_task: pid %d comm %s cgid=%llu cgroup=%s rt_class=%u",
-            cgc->rt_class, p->pid, p->comm, args->cgroup->kn->id, cg_name_buf,
-            (u32)cgc->rt_class);
+        log("\tinit_task: pid %d comm %s cgid=%llu cgroup=%s sens_class=%u",
+            cgc->sens_class, p->pid, p->comm, args->cgroup->kn->id, cg_name_buf,
+            (u32)cgc->sens_class);
     #endif /* DEBUG */
 
-    if (cgc->rt_class)
+    if (cgc->sens_class)
     {
-        taskc->rt_cpu = assign_rt_cpu(p, args->cgroup, taskc, true);
-        log("\tinit_task: RT task %d allocated to CPU %u", 1, p->pid, taskc->rt_cpu);
+        taskc->sens_cpu = assign_sens_cpu(p, args->cgroup, taskc, true);
+        log("\tinit_task: time-sensitive task %d allocated to CPU %u", 1, p->pid, taskc->sens_cpu);
     }
 
     p->scx.dsq_vtime = cgc->tvtime_now;
@@ -4501,7 +4510,7 @@ int BPF_STRUCT_OPS_SLEEPABLE(cgroup_init, struct cgroup *cgrp,
 
     cgc->weight = args->weight;
     cgc->hweight = HWEIGHT_ONE;
-    cgc->rt_class = is_cgroup_rt(cgrp) ? 1 : 0;
+    cgc->sens_class = is_cgroup_sens(cgrp) ? 1 : 0;
 
     cgv_node = bpf_obj_new(struct cgv_node);
     if (!cgv_node) {
@@ -4514,7 +4523,7 @@ int BPF_STRUCT_OPS_SLEEPABLE(cgroup_init, struct cgroup *cgrp,
     cgv_node->cvtime = cvtime_now;
     cgv_node->gen = cgc->node_gen;
 
-    log("\tcgroup_init: setting the stash to NON-NULL for cgroup %llu (weight=%llu)!!!", cgc->rt_class, cgid, args->weight);
+    log("\tcgroup_init: setting the stash to NON-NULL for cgroup %llu (weight=%llu)!!!", cgc->sens_class, cgid, args->weight);
 
     /* the storage and its node survive when the cpu controller is switched off */
     cgv_node = bpf_kptr_xchg(&cgc->node, cgv_node);
@@ -4549,7 +4558,7 @@ void BPF_STRUCT_OPS(cgroup_move, struct task_struct *p,
 {
     struct cgrp_ctx *from_cgc, *to_cgc;
     s64 delta;
-    bool was_rt;
+    bool was_sens;
 
     /*
      * cgroup_move has no sched_ext kfunc permissions. In particular, don't
@@ -4560,7 +4569,7 @@ void BPF_STRUCT_OPS(cgroup_move, struct task_struct *p,
     if (!from_cgc || !to_cgc)
         return;
 
-    was_rt = task_base_rt_class(p, from_cgc->rt_class);
+    was_sens = task_base_sens_class(p, from_cgc->sens_class);
 
     delta = (s64)(p->scx.dsq_vtime - from_cgc->tvtime_now);
     p->scx.dsq_vtime = to_cgc->tvtime_now + delta;
@@ -4571,7 +4580,7 @@ void BPF_STRUCT_OPS(cgroup_move, struct task_struct *p,
     leave_fallback(taskc, from_cgc);
 #endif
 
-    taskc->cgrp_rt_class = task_base_rt_class(p, to_cgc->rt_class);
+    taskc->cgrp_sens_class = task_base_sens_class(p, to_cgc->sens_class);
     if (cgmove_self_demotion(p, taskc)) {
         /* self-demotion: keep the effective class until the write returns */
         taskc->cgmove_hold = CGMOVE_HELD;
@@ -4580,26 +4589,26 @@ void BPF_STRUCT_OPS(cgroup_move, struct task_struct *p,
     } else {
         taskc->cgmove_hold = 0;
         if (!pi_waiters(taskc))
-            taskc->rt_class = taskc->cgrp_rt_class;
+            taskc->sens_class = taskc->cgrp_sens_class;
     }
 #if LOCK_HINTING
     taskc->current_cgid = to->kn->id;
 #endif
 
-    if (to_cgc->rt_class)
+    if (to_cgc->sens_class)
     {
-        taskc->rt_cpu = assign_rt_cpu(p, to, taskc, true);
-        log("\tcgroup_move: RT task %d allocated to CPU %u", 2, p->pid, taskc->rt_cpu);
+        taskc->sens_cpu = assign_sens_cpu(p, to, taskc, true);
+        log("\tcgroup_move: time-sensitive task %d allocated to CPU %u", 2, p->pid, taskc->sens_cpu);
     }
-    else if (from_cgc->rt_class || taskc->rt_cpu < nr_cpus)
+    else if (from_cgc->sens_class || taskc->sens_cpu < nr_cpus)
     {
-        release_rt_cpu_assignment(p, taskc);
+        release_sens_cpu_assignment(p, taskc);
     }
 
     /* the new class is counted by the next enqueue or running() */
     u32 cur_cpu = cnt_release(taskc, p->pid, from->kn->id);
     if ( cur_cpu < nr_cpus )
-        log("\tcgroup_move: moving task %d on CPU %d from cgroup %llu to cgroup %llu!!!", was_rt, p->pid, cur_cpu, from->kn->id, to->kn->id);
+        log("\tcgroup_move: moving task %d on CPU %d from cgroup %llu to cgroup %llu!!!", was_sens, p->pid, cur_cpu, from->kn->id, to->kn->id);
 }
 
 s32 BPF_STRUCT_OPS_SLEEPABLE(init)
@@ -4623,12 +4632,12 @@ s32 BPF_STRUCT_OPS_SLEEPABLE(init)
         scx_bpf_error("init: scx_bpf_create_dsq(FALLBACK_DSQ) failed (%d)", ret);
         return ret;
     }
-#if RT_VTIME
+#if SENS_VTIME
     u32 c;
     bpf_for(c, 0, nr_cpus) {
-        ret = scx_bpf_create_dsq(rt_dsq(c), -1);
+        ret = scx_bpf_create_dsq(sens_dsq(c), -1);
         if (ret) {
-            scx_bpf_error("init: scx_bpf_create_dsq(rt_dsq(%u)) failed (%d)", c, ret);
+            scx_bpf_error("init: scx_bpf_create_dsq(sens_dsq(%u)) failed (%d)", c, ret);
             return ret;
         }
     }
@@ -4676,10 +4685,10 @@ void BPF_STRUCT_OPS(cpu_release, s32 cpu, struct scx_cpu_release_args *args)
     scx_bpf_reenqueue_local();
     /* the local DSQ is empty now, its tasks count again where they are placed */
     if (cpuc)
-        __sync_lock_test_and_set(&cpuc->bk_cnt_pending, 0);
-#if RT_VTIME
+        __sync_lock_test_and_set(&cpuc->bg_cnt_pending, 0);
+#if SENS_VTIME
     if (bpf_ksym_exists(scx_bpf_dsq_reenq___ufs))
-        scx_bpf_dsq_reenq___ufs(rt_dsq(cpu), 0);
+        scx_bpf_dsq_reenq___ufs(sens_dsq(cpu), 0);
 #endif
 }
 
@@ -4699,7 +4708,7 @@ void BPF_STRUCT_OPS(ufs_exit, struct scx_exit_info *ei)
 void BPF_STRUCT_OPS(exit_task, struct task_struct *p, struct scx_exit_task_args *args)
 {
     u64 cgid = 0;
-    u8 rt_class = 0;
+    u8 sens_class = 0;
 
     struct task_ctx *taskc = bpf_task_storage_get(&task_ctx, p, 0, 0);
 
@@ -4722,17 +4731,17 @@ void BPF_STRUCT_OPS(exit_task, struct task_struct *p, struct scx_exit_task_args 
     }
 #endif
 
-    if (taskc->rt_cpu < nr_cpus)
-        release_rt_cpu_assignment(p, taskc);
+    if (taskc->sens_cpu < nr_cpus)
+        release_sens_cpu_assignment(p, taskc);
 
     guard_forget(taskc);	/* starvation guard */
 
 #if LOCK_HINTING
-    rt_class = taskc->rt_class;
+    sens_class = taskc->sens_class;
     cgid = taskc->current_cgid;
 #endif
 
-    /* the count first, then the reservation: see pi_set_task_rt() */
+    /* the count first, then the reservation: see pi_set_task_sens() */
     u32 cur_cpu = cnt_release(taskc, p->pid, 0);
 #if LOCK_HINTING
     pi_boost_dec(taskc, p->pid);
@@ -4740,9 +4749,9 @@ void BPF_STRUCT_OPS(exit_task, struct task_struct *p, struct scx_exit_task_args 
     if ( cur_cpu >= nr_cpus )
         return;
 
-    log("\ttask_exit: task with pid %d (cgid %llu) exiting!!!", rt_class, p->pid, cgid);
+    log("\ttask_exit: task with pid %d (cgid %llu) exiting!!!", sens_class, p->pid, cgid);
     #if !PIN_TASKS
-        rt_clear_claim( cur_cpu, p->pid );
+        sens_clear_claim( cur_cpu, p->pid );
     #endif
 }
 

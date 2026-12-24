@@ -1,6 +1,6 @@
 # UFS test suite
 
-pytest tests for `scx_weightedcg`: load, unload and restart under load, a stress-ng mix, the loader's options and lifecycle, regressions of fixed bugs (cgroup churn, RT saturation beyond the kernel's 30 s watchdog and the starvation guard, the loader's statistics under RT saturation, mixed CPU masks in one RT cgroup), and unit tests of the harness itself.
+pytest tests for `scx_weightedcg`: load, unload and restart under load, a stress-ng mix, the loader's options and lifecycle, regressions of fixed bugs (cgroup churn, time-sensitive saturation beyond the kernel's 30 s watchdog and the starvation guard, the loader's statistics under time-sensitive saturation, mixed CPU masks in one time-sensitive cgroup), and unit tests of the harness itself.
 
 ## Running
 
@@ -36,6 +36,6 @@ Logs go to `results/tests/<timestamp>/<test>/` (`loader-N.log`, `kmsg-N.log`, `s
 | `BPFTOOL` | `bpftool` | |
 | `UFS_TEST_VM` | detected | `1` for the looser timing limits of a VM ([ufs/limits.py](ufs/limits.py)) |
 | `UFS_CHURN_N` | 300 | cgroups in the cgroup churn test |
-| `UFS_SATURATION_S`, `UFS_GUARD_DUR_S` | 45, 120 | RT saturation in the watchdog and starvation-guard tests |
+| `UFS_SATURATION_S`, `UFS_GUARD_DUR_S` | 45, 120 | Time-sensitive saturation in the watchdog and starvation-guard tests |
 | `UFS_LOAD_MAX_S` | 900 | the longest a workload process may run |
 | `UFS_REQUIRE` | | `1`: a missing tool, bpftool or sched_ext fails a test instead of skipping it (the CI sets it) |

@@ -41,14 +41,14 @@ def cpu_s(pid):
         return int(f.read().split()[0]) / 1e9
 
 
-def test_long_boost_does_not_starve_rt(scheduler, layout, record_property):
-    """RT loops use every CPU and the BK holder stays boosted for seconds. It
-    keeps its CPU, and the RT loop that ran there must share the others."""
+def test_long_boost_does_not_starve_sens(scheduler, layout, record_property):
+    """Time-sensitive loops use every CPU and the background holder stays boosted for seconds. It
+    keeps its CPU, and the time-sensitive loop that ran there must share the others."""
     if not os.path.exists(POSTGRES_RB_PATH):
         pytest.skip("needs a build with LOCK_HINTING=1")
     tasks = Procs()
     try:
-        (holder,) = tasks.start(layout.bk, busy(30))
+        (holder,) = tasks.start(layout.bg, busy(30))
         (waiter,) = tasks.start(layout.hw, ["sleep", "60"])
         with busy_loops(layout.hw, nproc(), busy(30)) as loops:
             time.sleep(1)
@@ -63,5 +63,5 @@ def test_long_boost_does_not_starve_rt(scheduler, layout, record_property):
     record_property("holder_cpu_share", round(held, 2))
     record_property("loop_cpu_shares", [round(x, 2) for x in shares])
     assert held > 0.8, f"the boosted holder got {held:.0%} of a CPU"
-    assert min(shares) > 0.2, f"an RT loop starved next to the boosted holder: {shares}"
+    assert min(shares) > 0.2, f"a time-sensitive loop starved next to the boosted holder: {shares}"
     scheduler.assert_healthy()

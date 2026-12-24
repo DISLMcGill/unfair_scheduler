@@ -12,7 +12,7 @@ from . import skip
 from .cgroups import Cgroup, in_cgroup
 
 # Every workload ends by itself after UFS_LOAD_MAX_S (default 900 s): if the
-# driver hangs, RT busy loops would otherwise starve the BK tier (sshd too)
+# driver hangs, time-sensitive busy loops would otherwise starve the background tier (sshd too)
 # forever. bash checks $SECONDS without forking.
 LOAD_MAX_S = int(os.environ.get("UFS_LOAD_MAX_S", 900))
 
@@ -65,9 +65,9 @@ class Procs:
     def stop(self, sig=signal.SIGKILL):
         """Signal all processes and reap them.
 
-        A killed process must still run to exit. A BK process that is starved
-        by RT load therefore never exits while that load runs: stop RT load
-        first (outer `with` for RT, or explicit order). Instead of waiting
+        A killed process must still run to exit. A background process that is starved
+        by time-sensitive load therefore never exits while that load runs: stop time-sensitive load
+        first (outer `with` for time-sensitive, or explicit order). Instead of waiting
         until the load's own cap (UFS_LOAD_MAX_S), give up after
         STOP_TIMEOUT_S and fail loudly."""
         for p in self.procs:
@@ -88,7 +88,7 @@ class Procs:
         if stuck:
             raise RuntimeError(
                 f"processes {stuck} did not exit {self.STOP_TIMEOUT_S} s after SIGKILL: "
-                "starved BK tasks? Stop RT load before BK load")
+                "starved background tasks? Stop time-sensitive load before background load")
 
 
 # A process that switches its own CPU mask every ~0.5 ms between single CPUs,

@@ -1,12 +1,12 @@
 """cgroup v2 helpers.
 
-The scheduler treats a task as time-sensitive (RT) if the name of its cgroup or
-of the cgroup's parent contains RT_CGROUP_NAME ("hw", scx_weightedcg.h). All
+The scheduler treats a task as time-sensitive if the name of its cgroup or
+of the cgroup's parent contains SENS_CGROUP_NAME ("hw", scx_weightedcg.h). All
 test cgroups live below CG_PARENT, whose name must not contain "hw":
 
-    ufstest/hw   RT: the test driver (pytest) and RT workloads
-    ufstest/bk   BK workloads
-    ufstest/pg   BK: for a PostgreSQL postmaster, so new backends are BK
+    ufstest/hw   time-sensitive: the test driver (pytest) and time-sensitive workloads
+    ufstest/bg   background workloads
+    ufstest/pg   background: for a PostgreSQL postmaster, so new backends are background
 """
 
 import os
@@ -18,12 +18,12 @@ from pathlib import Path
 
 CG_ROOT = Path("/sys/fs/cgroup")
 CG_PARENT = CG_ROOT / "ufstest"
-RT_NAME = "hw"
+SENS_NAME = "hw"
 
 
-def is_rt_name(path: Path) -> bool:
+def is_sens_name(path: Path) -> bool:
     """The scheduler's rule: the leaf or its parent contains "hw"."""
-    return RT_NAME in path.name or RT_NAME in path.parent.name
+    return SENS_NAME in path.name or SENS_NAME in path.parent.name
 
 
 def _enable_controllers(cg: Path, controllers=("cpu", "cpuset")):
@@ -45,8 +45,8 @@ class Cgroup:
         return self.path.name
 
     @property
-    def is_rt(self):
-        return is_rt_name(self.path)
+    def is_sens(self):
+        return is_sens_name(self.path)
 
     def create(self, weight=None, cpus=None):
         self.path.mkdir(exist_ok=True)
@@ -120,7 +120,7 @@ class Layout:
     def __init__(self, parent: Path = CG_PARENT):
         self.parent = Cgroup(parent)
         self.hw = Cgroup(parent / "hw")
-        self.bk = Cgroup(parent / "bk")
+        self.bg = Cgroup(parent / "bg")
         self.pg = Cgroup(parent / "pg")
         self._origin = None
 
@@ -128,18 +128,18 @@ class Layout:
         _enable_controllers(CG_ROOT)
         self.parent.create()
         _enable_controllers(self.parent.path)
-        for cg in (self.hw, self.bk, self.pg):
+        for cg in (self.hw, self.bg, self.pg):
             cg.create()
-        assert self.hw.is_rt and not self.bk.is_rt and not self.pg.is_rt
+        assert self.hw.is_sens and not self.bg.is_sens and not self.pg.is_sens
         return self
 
     def child(self, name: str, weight=None, cpus=None) -> Cgroup:
-        """A further test cgroup below the parent; RT if its name contains "hw"."""
+        """A further test cgroup below the parent; time-sensitive if its name contains "hw"."""
         return Cgroup(self.parent.path / name).create(weight=weight, cpus=cpus)
 
-    def move_self_to_rt(self):
-        """Run the test driver in the RT tier: a BK driver is starved under RT
-        saturation, and then cannot measure or stop anything."""
+    def move_self_to_sens(self):
+        """Run the test driver in the time-sensitive tier: a background driver is starved under
+        time-sensitive saturation, and then cannot measure or stop anything."""
         self._origin = _own_cgroup()
         self.hw.add(os.getpid())
 
@@ -169,15 +169,15 @@ def cgroup_of(pid: int) -> str:
 def in_cgroup(cg: Cgroup, argv, deathsig="KILL", **popen_kwargs) -> subprocess.Popen:
     """Start argv in cg.
 
-    The child stops itself before exec; the test driver (RT) moves it into the
-    cgroup and continues it. A task must never move *itself* out of the RT
-    tier: it would turn BK inside the cgroup.procs write, while it holds
-    cgroup_threadgroup_rwsem, and starve there under RT saturation. Every
+    The child stops itself before exec; the test driver (time-sensitive) moves it into the
+    cgroup and continues it. A task must never move *itself* out of the time-sensitive
+    tier: it would turn background inside the cgroup.procs write, while it holds
+    cgroup_threadgroup_rwsem, and starve there under time-sensitive saturation. Every
     fork() in the system, the driver's included, then blocks on that lock.
     (preexec_fn is no alternative: the driver runs reader threads.)
 
     With deathsig, the process gets that signal when the driver dies, so a
-    crashed test run leaves no RT load behind.
+    crashed test run leaves no time-sensitive load behind.
     """
     prefix = ["setpriv", "--pdeathsig", deathsig, "--"] if deathsig and shutil.which("setpriv") else []
     p = subprocess.Popen(["sh", "-c", 'kill -STOP $$; exec "$@"', "sh", *prefix, *argv], **popen_kwargs)

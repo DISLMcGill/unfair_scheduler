@@ -46,7 +46,7 @@ def artifacts(request, artifacts_root):
 
 @pytest.fixture(scope="session")
 def system():
-    """Root, sched_ext and the cgroup layout; the driver itself runs in the RT tier."""
+    """Root, sched_ext and the cgroup layout; the driver itself runs in the time-sensitive tier."""
     if os.geteuid() != 0:
         skip("needs root: sudo -E pytest ...")
     if not scx.sched_ext_available():
@@ -56,7 +56,7 @@ def system():
     path = os.environ.get("PATH", "").split(":")
     os.environ["PATH"] = ":".join(path + [d for d in ("/usr/local/sbin", "/usr/sbin", "/sbin") if d not in path])
     layout = Layout().setup()
-    layout.move_self_to_rt()
+    layout.move_self_to_sens()
     yield layout
     layout.teardown()
 
@@ -73,7 +73,7 @@ def scheduler(request, system, artifacts):
     After the test, the scheduler must still be loaded: an ejection fails the
     test even if the test body did not check for it. After a passed test, its
     per-CPU task counters must be at rest too, if bpftool is available: a
-    leaked count keeps a CPU in the RT class for good.
+    leaked count keeps a CPU in the time-sensitive class for good.
     @pytest.mark.known_counter_leak("why") turns a leak into a warning.
     """
     marker = request.node.get_closest_marker("loader_args")
@@ -86,9 +86,9 @@ def scheduler(request, system, artifacts):
     # the per-CPU counters must be at rest once the test's load is gone
     leak = None
     if not why and s.proc is not None and rep is not None and rep.passed and shutil.which(BPFTOOL):
-        leak, first = driver_counter_leak(nproc(), system.hw, system.bk)
+        leak, first = driver_counter_leak(nproc(), system.hw, system.bg)
         if first is not None and leak is None:
-            request.node.user_properties.append(("counter_check_cleared_outside_rt", str(first)))
+            request.node.user_properties.append(("counter_check_cleared_outside_sens", str(first)))
     s.stop()
     if why and rep is not None and rep.passed:
         pytest.fail(f"scheduler ejected during the test: {'; '.join(why)}\n{report}", pytrace=False)

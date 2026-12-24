@@ -46,13 +46,13 @@ enum stat_idx {
 	STAT_PNC_AFFINITY,
 
 	STAT_BAD_REMOVAL,
-	STAT_DIRECT_RT,
+	STAT_DIRECT_SENS,
 	STAT_WQ_HINT,
 	STAT_WQ_REUSE,
 	STAT_PARTITION,
-	STAT_STARVE_GUARD,		/* starved BK tasks moved by the guard timer */
-	STAT_STARVE_TOUCH,		/* starved BK tasks switched in and preempted at once */
-	STAT_SELF_DEMOTE_HOLD,		/* RT tasks that moved themselves to BK, kept RT */
+	STAT_STARVE_GUARD,		/* starved background tasks moved by the guard timer */
+	STAT_STARVE_TOUCH,		/* starved background tasks switched in and preempted at once */
+	STAT_SELF_DEMOTE_HOLD,		/* time-sensitive tasks that moved themselves to background, held for a moment */
 	STAT_SELF_DEMOTE_RELEASE,	/* ... and demoted after their cgroup write */
 
 #if LOCK_HINTING
@@ -85,20 +85,20 @@ struct cgrp_stats {
     __u64 enq_idle_cnt;
 	__u64 enq_idle_max;
 
-	__u64 enq_bk_sum_ns;
-    __u64 enq_bk_cnt;
-	__u64 enq_bk_max;
+	__u64 enq_bg_sum_ns;
+    __u64 enq_bg_cnt;
+	__u64 enq_bg_max;
 
-	__u64 enq_rt_sum_ns;
-    __u64 enq_rt_cnt;
-	__u64 enq_rt_max;
+	__u64 enq_sens_sum_ns;
+    __u64 enq_sens_cnt;
+	__u64 enq_sens_max;
 
 	__u64 enq_cnt;
 
 	__u64 move_lat_sum_ns;
 	__u64 move_lat_cnt;
 
-	u8  rt_class;    		// 1=RT, 0=BK
+	u8  sens_class;    		// 1 = time-sensitive, 0 = background
 	u32			weight;
 };
 
@@ -110,12 +110,12 @@ struct cgrp_stats {
 #define DEBUG 0
 #endif
 
-#ifndef RT_VTIME
-#define RT_VTIME 1
+#ifndef SENS_VTIME
+#define SENS_VTIME 1
 #endif
 
-#ifndef RT_ACTIVE_CHECK
-#define RT_ACTIVE_CHECK 1
+#ifndef SENS_ACTIVE_CHECK
+#define SENS_ACTIVE_CHECK 1
 #endif
 
 #ifndef WEIGHTED_FALLBACK_DSQ
@@ -126,8 +126,8 @@ struct cgrp_stats {
 #define PIN_TASKS 1
 #endif
 
-#ifndef RT_CGROUP_NAME
-#define RT_CGROUP_NAME "hw"
+#ifndef SENS_CGROUP_NAME
+#define SENS_CGROUP_NAME "hw"
 #endif
 
 #ifndef CGROUP_NAME_LEN
@@ -139,9 +139,9 @@ struct cgrp_stats {
 #endif
 
 #if DEBUG
-#define log(fmt, rt_class, ...) if ( rt_class == 2 ) bpf_printk(fmt, ##__VA_ARGS__)
+#define log(fmt, sens_class, ...) if ( sens_class == 2 ) bpf_printk(fmt, ##__VA_ARGS__)
 #else
-#define log(fmt, rt_class, ...)
+#define log(fmt, sens_class, ...)
 #endif
 
 #endif

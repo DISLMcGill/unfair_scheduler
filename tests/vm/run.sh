@@ -9,7 +9,7 @@
 #   --kit KERNEL         a prebuilt kernel with the sched_ext headers of its version
 #                        (tests/vm/kernel-kit.sh), e.g. debian:7.3.4+deb13-amd64 or
 #                        mainline:7.0.14, cached in ~/.cache/ufs-kernels (UFS_KERNEL_CACHE)
-#   --cpus N             vCPUs (default 4); 8 exercises more of the RT CPU assignment
+#   --cpus N             vCPUs (default 4); 8 exercises more of the time-sensitive CPU assignment
 #   --append ARGS        extra kernel command line (e.g. preempt=full)
 #
 # The guest sees the host's root filesystem (clang, bpftool, stress-ng, pytest
