@@ -1,0 +1,5 @@
+comment = 'Session controls for UFS cgroup placement'
+default_version = '1.0'
+module_pathname = '$libdir/pg_sched'
+schema = 'ufs'
+relocatable = false

@@ -1,6 +1,7 @@
 *.pyc
 *.log*
 *.txt
+!/integrations/mariadb/plugin/CMakeLists.txt
 *.o
 *.gz
 scx_weightedcg
@@ -22,3 +23,11 @@ __pycache__/
 /environment/.env
 /environment/secrets/
 /benchmark_results/
+
+# Optional database integrations
+/integrations/postgres/lock_hinting/postgresql/
+/integrations/postgres/plugin/*.bc
+/integrations/postgres/plugin/*.so
+/integrations/postgres/plugin/pg_sched-cgmv
+/integrations/postgres/plugin/regression.*
+/integrations/mariadb/plugin/build/

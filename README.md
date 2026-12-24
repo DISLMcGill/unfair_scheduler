@@ -80,6 +80,12 @@ To build and run the scheduler, you need the following dependencies:
    make
    ```
 
+## Database integrations
+
+The [database integrations](integrations/README.md) let PostgreSQL and
+MariaDB sessions select their UFS class and CPU weight from SQL. PostgreSQL
+can also report lock waits to UFS through an optional server patch.
+
 ## Benchmark framework
 
 Use the [benchmark framework](benchmark/README.md) to compare UFS, EEVDF
