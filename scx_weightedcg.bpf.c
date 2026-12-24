@@ -46,6 +46,7 @@ static __always_inline bool ufs_dsq_move_to_local(u64 dsq_id)
 #if RT_VTIME
 /* RT tasks waiting for a CPU that runs RT tasks, in vtime order: one DSQ per CPU */
 #define RT_DSQ_BASE	(1ULL << 56)
+#define RT_STEAL_NS	(100ULL * 1000 * 1000)	/* longest wait for the CPU of a boosted holder */
 #define RT_CHARGE_MIN	4	/* weight factors are capped to 1/RT_CHARGE_MIN..RT_CHARGE_MAX: */
 #define RT_CHARGE_MAX	64	/* a ratio of 256 bounds the wait */
 
@@ -244,6 +245,9 @@ struct task_ctx {
 #if RT_VTIME
     u32 rt_hweight;     // hweight of its RT cgroup at the last charge, 0 = none
     u32 rt_vtime_cpu;   // CPU whose RT vtime clock dsq_vtime refers to, nr_cpus = none
+#if LOCK_HINTING
+    u64 rt_queued_at;   // when rt_queue() queued it
+#endif
 #endif
 
 #if DEBUG
@@ -1312,6 +1316,8 @@ static __always_inline void pi_convert_count(struct task_ctx *taskc,
     cnt_dec(cpuc, !to_rt, cpu, 0, 0);
 }
 
+static u32 pi_nr_boosted;	/* sum of pi_boost_cnt: CPUs that run a boosted holder */
+
 static __always_inline void pi_boost_cnt_dec(u32 cpu, s32 pid)
 {
     struct cpu_ctx *cpuc = find_cpu_ctx(cpu);
@@ -1324,7 +1330,9 @@ static __always_inline void pi_boost_cnt_dec(u32 cpu, s32 pid)
         log("\tpi_boost_dec: ERROR, pi_boost_cnt underflow on cpu %u for pid %d",
             0, cpu, pid);
         __sync_fetch_and_add(&cpuc->pi_boost_cnt, 1);
+        return;
     }
+    __sync_fetch_and_sub(&pi_nr_boosted, 1);
 }
 
 /* pi_boosted_cpu changes only by exchange, and the reservation is added before it is published */
@@ -1343,6 +1351,7 @@ static __always_inline void pi_boost_inc(struct task_ctx *taskc, u32 cpu, s32 pi
         return;
 
     __sync_fetch_and_add(&cpuc->pi_boost_cnt, 1);
+    __sync_fetch_and_add(&pi_nr_boosted, 1);
     old = __sync_lock_test_and_set(&taskc->pi_boosted_cpu, cpu);
     if (old < nr_cpus)
         pi_boost_cnt_dec(old, pid);  /* the old one, or ours twice */
@@ -2355,9 +2364,12 @@ static __always_inline bool rt_vtime_behind(struct task_struct *p, struct task_c
  * empty: never insert there behind @p's back, or RT tasks that take turns in
  * it starve the RT DSQ.
  */
-static __always_inline void rt_queue(struct task_struct *p, u32 cpu, u64 enq_flags,
-                                     bool preempt)
+static __always_inline void rt_queue(struct task_struct *p, struct task_ctx *taskc, u32 cpu,
+                                     u64 enq_flags, bool preempt)
 {
+#if LOCK_HINTING
+    taskc->rt_queued_at = scx_bpf_now();
+#endif
     scx_bpf_dsq_insert_vtime(p, rt_dsq(cpu), task_slice_ns, p->scx.dsq_vtime,
                              enq_flags & ~(SCX_ENQ_HEAD | SCX_ENQ_PREEMPT));
     /* the CPU may have gone idle since the caller looked */
@@ -2420,6 +2432,49 @@ static __always_inline bool rt_dispatch(u32 cpu, struct task_struct *prev)
         return true;
     return ufs_dsq_move_to_local(dsq);
 }
+
+#if LOCK_HINTING
+/*
+ * A boosted lock holder keeps its CPU until the boost ends, however long that
+ * takes. Run an RT task here that waited RT_STEAL_NS for that CPU. Not sooner:
+ * without an RT task there, the holder runs on as BK when the boost ends.
+ */
+static __noinline int rt_steal_from_boosted(u32 cpu)
+{
+    struct cpu_ctx *cpuc = find_cpu_ctx(cpu);
+    u64 now = scx_bpf_now();
+    u32 c;
+
+    if (!cpuc || cpuc->pi_boost_cnt)
+        return 0;
+    bpf_for(c, 0, nr_cpus) {
+        struct cpu_ctx *from = find_cpu_ctx(c);
+        struct task_struct *q;
+        bool moved = false;
+
+        if (c == cpu || !from || !READ_ONCE(from->pi_boost_cnt) ||
+            scx_bpf_dsq_nr_queued(rt_dsq(c)) <= 0)
+            continue;
+        bpf_for_each(scx_dsq, q, rt_dsq(c), 0) {
+            struct task_ctx *qctx = bpf_task_storage_get(&task_ctx, q, 0, 0);
+
+            /* a queued holder waits for its own CPU */
+            if (!qctx || qctx->pi_waiter_cnt ||
+                time_before(now, qctx->rt_queued_at + RT_STEAL_NS) ||
+                !bpf_cpumask_test_cpu(cpu, q->cpus_ptr) ||
+                !scx_bpf_dsq_move(BPF_FOR_EACH_ITER, q, SCX_DSQ_LOCAL, 0))
+                continue;
+            cnt_add(qctx, cpuc, cpu, true, q->pid);
+            rt_vtime_behind(q, qctx, cpu, cpuc);
+            moved = true;
+            break;
+        }
+        if (moved)
+            return 1;
+    }
+    return 0;
+}
+#endif
 #endif
 
 #if PIN_TASKS && !LOCK_HINTING && !DEBUG
@@ -2459,7 +2514,7 @@ static __always_inline s32 try_wake_assigned_rt(struct task_struct *p,
     stat_inc(STAT_DIRECT_RT);
 #if RT_VTIME
     if (previous) {
-        rt_queue(p, cpu, 0, behind);
+        rt_queue(p, taskc, cpu, 0, behind);
         return cpu;
     }
 #endif
@@ -2775,7 +2830,7 @@ s32 BPF_STRUCT_OPS(select_cpu, struct task_struct *p, s32 prev_cpu, u64 wake_fla
 
 #if RT_VTIME
             if (tgtc && !is_idle && !can_kick)
-                rt_queue(p, tgt, 0, is_behind && !pi_block_preempt);
+                rt_queue(p, taskc, tgt, 0, is_behind && !pi_block_preempt);
             else
 #endif
             scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL_ON | tgt, task_slice_ns, rt_flags);
@@ -3158,7 +3213,7 @@ void BPF_STRUCT_OPS(enqueue, struct task_struct *p, u64 enq_flags)
 #if RT_VTIME
         /* SCX_ENQ_LAST: dispatch() let @p keep the CPU (rt_dispatch()) */
         if (tgtc && !is_idle && !can_kick && !(enq_flags & SCX_ENQ_LAST))
-            rt_queue(p, tgt, enq_flags, is_behind && (enq_flags & SCX_ENQ_WAKEUP));
+            rt_queue(p, taskc, tgt, enq_flags, is_behind && (enq_flags & SCX_ENQ_WAKEUP));
         else
 #endif
         scx_bpf_dsq_insert( p, SCX_DSQ_LOCAL_ON | tgt, task_slice_ns, rt_flags );
@@ -4153,6 +4208,10 @@ void BPF_STRUCT_OPS(dispatch, s32 cpu, struct task_struct *prev)
 
 #if RT_VTIME
     /* not by rt_cnt: cgroup_move() and an ending boost take the count of a queued task */
+#if LOCK_HINTING
+    if (READ_ONCE(pi_nr_boosted) && rt_steal_from_boosted(cpu))
+        return;
+#endif
     if (rt_dispatch(cpu, prev))
         return;
 #endif
