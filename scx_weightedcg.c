@@ -30,10 +30,14 @@ const char help_fmt[] =
 "\n"
 "See the top-level comment in .bpf.c for more details.\n"
 "\n"
-"Usage: %s [-G GUARD_MS] [-v]\n"
+"Usage: %s [-G GUARD_MS] [-r LIST] [-v]\n"
 "\n"
 "  -G GUARD_MS   Starvation guard: touch a background task that has been runnable for\n"
 "                GUARD_MS (default 10000, max 20000, 0 = off)\n"
+"  -r LIST       The cgroups of the time-sensitive tier, separated by commas. NAME: the cgroup NAME\n"
+"                and everything below it. NAME*: the same for every name that starts\n"
+"                with NAME. -TEXT: not if a name contains TEXT. Default:\n"
+"                " SENS_NAMES_DEFAULT "\n"
 "  -v            Print libbpf debug messages\n"
 "  -h            Display this help and exit\n";
 
@@ -50,6 +54,31 @@ static int libbpf_print_fn(enum libbpf_print_level level, const char *format, va
 static void sigint_handler(int dummy)
 {
 	exit_req = 1;
+}
+
+/* Parse the list of -r into the program's constants. */
+static int set_names(struct scx_weightedcg_bpf *skel, const char *list)
+{
+	unsigned int n = 0;
+
+	while (*list) {
+		size_t len = strcspn(list, ",");
+		struct cg_name *e = (struct cg_name *)&skel->rodata->sens_names[n];
+		bool exclude = *list == '-';
+		bool prefix = !exclude && len && list[len - 1] == '*';
+		size_t n_chars = len - exclude - prefix;
+
+		if (n == NAMES_MAX || len <= exclude + prefix || n_chars >= sizeof(e->name)) {
+			fprintf(stderr, "-r: expected at most %d names of 1..%zu characters\n",
+				NAMES_MAX, sizeof(e->name) - 1);
+			return -1;
+		}
+		memcpy(e->name, list + exclude, n_chars);
+		e->match = exclude ? MATCH_EXCLUDE : prefix ? MATCH_PREFIX : MATCH_WHOLE;
+		n++;
+		list += len + (list[len] == ',');
+	}
+	return 0;
 }
 
 static inline double ns_to_s(uint64_t ns) { return (double)ns / 1e9; }
@@ -270,8 +299,9 @@ int main(int argc, char **argv)
 	__s32 opt;
 	__u64 ecode;
 	unsigned long starve_guard_ms = 10000;
+	const char *sens_names = SENS_NAMES_DEFAULT;
 
-	while ((opt = getopt(argc, argv, "G:vh")) != -1) {
+	while ((opt = getopt(argc, argv, "G:r:vh")) != -1) {
 		char *end;
 
 		switch (opt) {
@@ -283,6 +313,9 @@ int main(int argc, char **argv)
 				fprintf(stderr, "-G: expected 0..20000 ms\n");
 				return 1;
 			}
+			break;
+		case 'r':
+			sens_names = optarg;
 			break;
 		case 'v':
 			verbose = true;
@@ -306,6 +339,8 @@ restart:
 	assert(skel->rodata->nr_cpus <= MAX_CPUS);
 	skel->rodata->loader_tgid = getpid();
 	skel->rodata->starve_guard_ms = starve_guard_ms;
+	if (set_names(skel, sens_names))
+		return 1;
 	init_cpu_numa_nodes(skel);
 	skel->struct_ops.weightedcg_ops->flags |=
 		__COMPAT_ENUM_OR_ZERO("scx_ops_flags", "SCX_OPS_BUILTIN_IDLE_PER_NODE");

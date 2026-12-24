@@ -36,6 +36,11 @@ GUARD_DUR_S = env_int("UFS_GUARD_DUR_S", 120)
 # in total over 120 s (12-13 touches of ~20 us) with a 1 s guard period.
 STARVED_CPU_US = 5_000 if VM else 2_000
 
+# A busy loop that should run, while it shares its CPU with at most one other
+# busy loop: at least this share of one CPU (expected: 0.5 or more). The
+# basic tests use it to tell "runs" from "starved", not to measure fairness.
+RUNS_SHARE = 0.2 if VM else 0.3
+
 # The loader prints statistics every 2 s; under saturation at least this share
 # of the expected blocks must arrive.
 LOADER_BLOCKS = 0.6

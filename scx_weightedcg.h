@@ -13,6 +13,25 @@ enum {
 	HWEIGHT_ONE		= 1LLU << 16,
 };
 
+/*
+ * -r: the cgroups of the time-sensitive tier, each with everything below it.
+ * The first name[0] == 0 ends the list.
+ */
+#define NAMES_MAX	16	/* a power of two */
+/* users create cgroups with any name below user.slice */
+#define SENS_NAMES_DEFAULT "hw,hw_*,sensitive,sensitive_*,-user.slice"
+
+enum name_match {
+	MATCH_WHOLE,
+	MATCH_PREFIX,		/* NAME* */
+	MATCH_EXCLUDE,		/* -NAME: any part of the name */
+};
+
+struct cg_name {
+	char name[64];		/* CGROUP_NAME_LEN */
+	__u32 match;
+};
+
 enum stat_idx {
 	STAT_ACT,
 	STAT_DEACT,
@@ -124,10 +143,6 @@ struct cgrp_stats {
 
 #ifndef PIN_TASKS
 #define PIN_TASKS 1
-#endif
-
-#ifndef SENS_CGROUP_NAME
-#define SENS_CGROUP_NAME "hw"
 #endif
 
 #ifndef CGROUP_NAME_LEN

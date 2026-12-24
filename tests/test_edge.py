@@ -1,17 +1,101 @@
-"""Edge cases of the scheduler: the loader's lifecycle."""
+"""Edge cases of the scheduler: cgroup naming and nesting, the loader's lifecycle."""
 
 import json
 import subprocess
 import threading
+import time
 
 import pytest
 
-from ufs import REPO, skip
+from ufs import REPO, limits, skip
 from ufs import sched as scx
 from ufs.cgroups import in_cgroup
+from ufs.load import BUSY, Procs, busy_loops, nproc
+from ufs.measure import cpu_over
 from ufs.stats import BPFTOOL
 
 pytestmark = pytest.mark.quick
+
+
+def _assert_runs(cpu_s, elapsed, what, share=None):
+    share = limits.RUNS_SHARE if share is None else share
+    assert cpu_s >= share * elapsed, f"{what} got {cpu_s:.3f}s of CPU in {elapsed:.1f}s"
+
+
+def _assert_starved(cpu_s, what):
+    assert cpu_s * 1e6 < limits.STARVED_CPU_US, f"{what} got {cpu_s * 1e3:.1f}ms of CPU under time-sensitive saturation"
+
+
+# -- cgroup naming and nesting ------------------------------------------------
+
+def test_sens_grandchild_of_sens_cgroup(scheduler, layout, record_property):
+    """A cgroup below a time-sensitive cgroup's child (hw_top/mid/leaf) is time-sensitive like its
+    ancestors: a time-sensitive service that creates sub-cgroups (containers,
+    systemd units with delegation) must not lose its tier."""
+    top = layout.child("hw_top")
+    bg = Procs()
+    try:
+        leaf = top.child("mid").child("leaf")
+        bg.start(layout.bg, BUSY)  # a background loop for comparison
+        bg.wait_in(layout.bg)
+        # the deep loop is stopped after the time-sensitive loops: if it is background, it starves
+        with busy_loops(leaf, 1) as deep:
+            (pid,) = deep.pids
+            with busy_loops(layout.hw, nproc()):
+                time.sleep(0.5)
+                cpu, elapsed = cpu_over([pid], 3)
+                scheduler.assert_healthy()
+    finally:
+        bg.stop()
+        top.remove()
+    record_property("leaf_cpu_ms", round(cpu[pid] * 1e3, 1))
+    _assert_runs(cpu[pid], elapsed, "the loop in hw_top/mid/leaf")
+
+
+@pytest.mark.parametrize("path", ["thwart", "hwclock.service", "user.slice/hw"])
+def test_not_sens_by_name(scheduler, layout, path, record_property):
+    """Only "hw" and "hw_*" are time-sensitive, and nothing below user.slice, where users
+    create cgroups with any name."""
+    top = cg = layout.child(path.split("/")[0])
+    bg = Procs()
+    try:
+        for name in path.split("/")[1:]:
+            cg = cg.child(name)
+        bg.start(cg, BUSY)
+        bg.wait_in(cg)
+        with busy_loops(layout.hw, nproc()):
+            time.sleep(0.5)
+            cpu, _ = cpu_over(bg.pids, 3)
+            scheduler.assert_healthy()
+    finally:
+        bg.stop()  # after the time-sensitive loops: a starved background task cannot exit
+        top.remove()
+    (cpu_s,) = cpu.values()
+    record_property("cpu_ms", round(cpu_s * 1e3, 1))
+    _assert_starved(cpu_s, f"the loop in {path}")
+
+
+@pytest.mark.loader_args("-r", "hw,fast*,-slow")
+def test_sens_names_option(scheduler, layout, record_property):
+    """-r names the time-sensitive cgroups: fastlane is time-sensitive, fastlane/slow is not."""
+    top = layout.child("fastlane")
+    bg = Procs()
+    try:
+        slow = top.child("slow")
+        (bg_pid,) = (p.pid for p in bg.start(slow, BUSY))
+        bg.wait_in(slow)
+        leaf = top.child("leaf")
+        with busy_loops(layout.hw, nproc()), busy_loops(leaf, 1) as sens:
+            (sens_pid,) = sens.pids
+            time.sleep(0.5)
+            cpu, elapsed = cpu_over([sens_pid, bg_pid], 3)
+            scheduler.assert_healthy()
+    finally:
+        bg.stop()
+        top.remove()
+    record_property("cpu_ms", {"time-sensitive": round(cpu[sens_pid] * 1e3, 1), "background": round(cpu[bg_pid] * 1e3, 1)})
+    _assert_runs(cpu[sens_pid], elapsed, "the loop in fastlane/leaf")
+    _assert_starved(cpu[bg_pid], "the loop in fastlane/slow")
 
 
 # -- the loader ----------------------------------------------------------------

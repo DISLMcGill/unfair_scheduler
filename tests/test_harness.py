@@ -8,7 +8,7 @@ import time
 import pytest
 
 from ufs import REPO, limits, load, stats
-from ufs.cgroups import CG_PARENT, SENS_NAME, is_sens_name
+from ufs.cgroups import CG_PARENT, SENS_NAMES, is_sens_name
 from ufs.measure import SchedStat, alive, last_cpu, parse_stat, proc_state, read_stat, task_tree_states
 from ufs.sched import EJECT_RE, parse_blocks
 from ufs.stats import stat_indices, sum_percpu_dump
@@ -81,20 +81,17 @@ def test_ejection_regex():
 
 
 def test_sens_naming_rule():
-    assert is_sens_name(CG_PARENT / "hw")
-    assert is_sens_name(CG_PARENT / "hw" / "x")  # parent contains "hw"
-    assert is_sens_name(CG_PARENT / "hw_low")
-    assert not is_sens_name(CG_PARENT / "bg")
-    assert not is_sens_name(CG_PARENT / "pg")
-    assert not is_sens_name(CG_PARENT)
+    for name in ("hw", "hw/x", "hw/x/y", "hw_low", "sensitive", "sensitive/x", "sensitive_low"):
+        assert is_sens_name(CG_PARENT / name)
+    for name in ("", "bg", "pg", "hwclock.service", "thwart", "insensitive", "background", "user.slice/hw", "user.slice/hw/x"):
+        assert not is_sens_name(CG_PARENT / name)
 
 
 def test_sens_name_matches_scheduler():
-    """The harness classifies cgroups with the scheduler's SENS_CGROUP_NAME."""
+    """is_sens_name() implements the scheduler's default list."""
     header = (REPO / "scx_weightedcg.h").read_text()
-    m = re.search(r'#define\s+SENS_CGROUP_NAME\s+"([^"]*)"', header)
-    assert m, "SENS_CGROUP_NAME not found in scx_weightedcg.h"
-    assert m.group(1) == SENS_NAME
+    names = ",".join(f"{name},{name}_*" for name in SENS_NAMES)
+    assert f'#define SENS_NAMES_DEFAULT "{names},-user.slice"' in header
 
 
 def test_schedstat_delta():

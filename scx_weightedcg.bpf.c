@@ -18,6 +18,7 @@ const volatile s32 cpu_numa_node[MAX_CPUS];
 const volatile u32 loader_tgid;	/* the loader process, time-sensitive */
 
 const volatile u32 starve_guard_ms = 10000;	/* starvation guard threshold, 0 = off */
+const volatile struct cg_name sens_names[NAMES_MAX];	/* which cgroups are time-sensitive */
 u64 hz_jiffies0, hz_ms0;	/* kernel_hz(): jiffies and time at init */
 
 #define GUARD_TICK_NS		(5000ULL * 1000 * 1000)	/* timer period; touch by threshold + 5 s */
@@ -159,6 +160,12 @@ struct cgv_node {
     __u32			gen;		// node_gen of the cgroup when it was created
 };
 
+enum named {
+	NAMED_NO,
+	NAMED_YES,
+	NAMED_EXCLUDED,		// and everything below it
+};
+
 struct cgrp_ctx {
 	u32			nr_active;
 	u32			nr_runnable;
@@ -174,6 +181,7 @@ struct cgrp_ctx {
 	u64			tvtime_now;
 
 	u8  sens_class;    		// 1 = time-sensitive, 0 = background
+	u8  sens;				// enum named, by the list of -r
 	u64 enq_count;        	// monotonic, bumps on every enqueue intent
 
 	/* NULL while the cgroup's node is on a cgv_tree. Freed with the cgroup. */
@@ -729,65 +737,68 @@ static __always_inline void dump_cgroup_tasks( u32 pid, u64 cgid, u64 vtime )
 
 // DUMPING UTILITIES END
 
-static __always_inline bool str_contains_sens_cgroup_name(const char *s)
+static __always_inline bool cg_name_matches(const volatile struct cg_name *e, const char *name)
 {
-    const char target[] = SENS_CGROUP_NAME;
+    u32 last = e->match == MATCH_EXCLUDE ? CGROUP_NAME_LEN : 1;
+    u32 i, j;
 
-    _Static_assert(sizeof(target) > 1, "SENS_CGROUP_NAME must not be empty");
-    _Static_assert(sizeof(target) <= CGROUP_NAME_LEN,
-                   "SENS_CGROUP_NAME is longer than CGROUP_NAME_LEN");
-
-#pragma clang loop unroll(full)
-    for (u32 i = 0; i <= CGROUP_NAME_LEN - sizeof(target); i++) {
+    bpf_for(i, 0, last) {
         bool match = true;
 
-#pragma clang loop unroll(full)
-        for (u32 j = 0; j < sizeof(target) - 1; j++) {
-            if (s[i + j] != target[j])
-                match = false;
-        }
+        /* a whole name also compares the final 0 */
+        bpf_for(j, 0, CGROUP_NAME_LEN) {
+            char c = e->name[j & (CGROUP_NAME_LEN - 1)];
 
+            if (!c && e->match != MATCH_WHOLE)
+                break;
+            if (i + j >= CGROUP_NAME_LEN || name[(i + j) & (CGROUP_NAME_LEN - 1)] != c) {
+                match = false;
+                break;
+            }
+            if (!c)
+                break;
+        }
         if (match)
             return true;
-
-        if (!s[i])
-            return false;
+        if (!name[i & (CGROUP_NAME_LEN - 1)])
+            break;
     }
-
     return false;
 }
 
-// Check if cgroup name or its parent contains SENS_CGROUP_NAME.
-// Change SENS_CGROUP_NAME to "time-sensitive", "interactive", or the string of your liking.
-static __always_inline bool is_cgroup_sens(struct cgroup *cgrp)
+/* A listed cgroup and all below it are time-sensitive, but nothing below an excluded one. */
+static __noinline u32 cgroup_named(struct cgroup *cgrp)
 {
-    struct kernfs_node *kn  = NULL;
-    struct kernfs_node *pkn = NULL;
-    const char *nptr = NULL, *pptr = NULL;
-    char leaf[CGROUP_NAME_LEN] = {}, par[CGROUP_NAME_LEN] = {};
+    char name[CGROUP_NAME_LEN] = {};
+    struct cgroup *parent;
+    u32 cls = NAMED_NO, i;
 
-    if (!cgrp)
-        return false;
+    if (cgrp->level > 0) {
+        parent = bpf_cgroup_ancestor(cgrp, cgrp->level - 1);
+        if (parent) {
+            struct cgrp_ctx *pcgc = bpf_cgrp_storage_get(&cgrp_ctx, parent, 0, 0);
 
-    /* leaf name */
-    bpf_probe_read_kernel(&kn, sizeof(kn), &cgrp->kn);
-    if (!kn)
-        return false;
+            if (pcgc)
+                cls = pcgc->sens;
+            bpf_cgroup_release(parent);
+        }
+    }
+    if (cls == NAMED_EXCLUDED)
+        return cls;
 
-    bpf_probe_read_kernel(&nptr, sizeof(nptr), &kn->name);
-    bpf_probe_read_kernel_str(leaf, sizeof(leaf), nptr);
-    if (str_contains_sens_cgroup_name(leaf))
-        return true;
+    bpf_probe_read_kernel_str(name, sizeof(name), BPF_CORE_READ(cgrp, kn, name));
+    bpf_for(i, 0, NAMES_MAX) {
+        const volatile struct cg_name *e = &sens_names[i & (NAMES_MAX - 1)];
 
-    // parent name (root has no parent)
-    bpf_probe_read_kernel(&pkn, sizeof(pkn), &kn->__parent);
-    if (!pkn)
-        return false;
-
-    bpf_probe_read_kernel(&pptr, sizeof(pptr), &pkn->name);
-    bpf_probe_read_kernel_str(par, sizeof(par), pptr);
-
-    return str_contains_sens_cgroup_name(par);
+        if (!e->name[0])
+            break;
+        if (!cg_name_matches(e, name))
+            continue;
+        if (e->match == MATCH_EXCLUDE)
+            return NAMED_EXCLUDED;
+        cls = NAMED_YES;
+    }
+    return cls;
 }
 
 /* kernel threads are time-sensitive, or time-sensitive tasks starve the RCU and sched_ext watchdog kthreads */
@@ -837,7 +848,7 @@ static void cgrp_enqueue_stat( struct cgroup *cgrp, struct cgrp_ctx* cgc, s32 pi
 
         bpf_probe_read_kernel_str(cg_stat->name, sizeof(cg_stat->name), cgrp->kn->name);
         cg_stat->weight = cgc->weight;
-        cg_stat->sens_class = is_cgroup_sens( cgrp );
+        cg_stat->sens_class = cgc->sens_class;
     }
 
     __sync_fetch_and_add( &cg_stat->enq_cnt, 1 );
@@ -4510,7 +4521,8 @@ int BPF_STRUCT_OPS_SLEEPABLE(cgroup_init, struct cgroup *cgrp,
 
     cgc->weight = args->weight;
     cgc->hweight = HWEIGHT_ONE;
-    cgc->sens_class = is_cgroup_sens(cgrp) ? 1 : 0;
+    cgc->sens = cgroup_named(cgrp);
+    cgc->sens_class = cgc->sens == NAMED_YES;
 
     cgv_node = bpf_obj_new(struct cgv_node);
     if (!cgv_node) {

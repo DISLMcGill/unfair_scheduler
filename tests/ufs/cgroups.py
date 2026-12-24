@@ -1,8 +1,8 @@
 """cgroup v2 helpers.
 
-The scheduler treats a task as time-sensitive if the name of its cgroup or
-of the cgroup's parent contains SENS_CGROUP_NAME ("hw", scx_weightedcg.h). All
-test cgroups live below CG_PARENT, whose name must not contain "hw":
+The scheduler treats a task as time-sensitive if its cgroup or one above it
+is named "hw" or "hw_*" (SENS_NAMES_DEFAULT, scx_weightedcg.h). All test cgroups
+live below CG_PARENT, which must not have such a name:
 
     ufstest/hw   time-sensitive: the test driver (pytest) and time-sensitive workloads
     ufstest/bg   background workloads
@@ -18,12 +18,14 @@ from pathlib import Path
 
 CG_ROOT = Path("/sys/fs/cgroup")
 CG_PARENT = CG_ROOT / "ufstest"
-SENS_NAME = "hw"
+SENS_NAMES = ("hw", "sensitive")
 
 
 def is_sens_name(path: Path) -> bool:
-    """The scheduler's rule: the leaf or its parent contains "hw"."""
-    return SENS_NAME in path.name or SENS_NAME in path.parent.name
+    """The scheduler's default rule (SENS_NAMES_DEFAULT): "hw", "hw_*", the same with
+    "sensitive", and everything below."""
+    return (any(part == name or part.startswith(name + "_") for part in path.parts for name in SENS_NAMES)
+            and not any("user.slice" in part for part in path.parts))
 
 
 def _enable_controllers(cg: Path, controllers=("cpu", "cpuset")):
@@ -134,7 +136,7 @@ class Layout:
         return self
 
     def child(self, name: str, weight=None, cpus=None) -> Cgroup:
-        """A further test cgroup below the parent; time-sensitive if its name contains "hw"."""
+        """A further test cgroup below the parent; time-sensitive if its name is "hw" or "hw_*"."""
         return Cgroup(self.parent.path / name).create(weight=weight, cpus=cpus)
 
     def move_self_to_sens(self):
