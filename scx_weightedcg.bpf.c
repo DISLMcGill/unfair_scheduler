@@ -4674,6 +4674,9 @@ void BPF_STRUCT_OPS(cpu_release, s32 cpu, struct scx_cpu_release_args *args)
     if (cpuc)
         WRITE_ONCE(cpuc->released, 1);
     scx_bpf_reenqueue_local();
+    /* the local DSQ is empty now, its tasks count again where they are placed */
+    if (cpuc)
+        __sync_lock_test_and_set(&cpuc->bk_cnt_pending, 0);
 #if RT_VTIME
     if (bpf_ksym_exists(scx_bpf_dsq_reenq___ufs))
         scx_bpf_dsq_reenq___ufs(rt_dsq(cpu), 0);
