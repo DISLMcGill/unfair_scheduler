@@ -649,6 +649,23 @@ static long balance_sens_assignment_cb(void *map, void *key, void *val, void *pr
 #endif
 }
 
+/* A move needs a CPU with at least two assignments more than another one. */
+static __noinline bool sens_assigned_unevenly(void)
+{
+    u64 min = ~0ULL, max = 0;
+    u32 cpu;
+
+    bpf_for(cpu, 0, nr_cpus) {
+        u64 count = sens_assigned_count(cpu);
+
+        if (count < min)
+            min = count;
+        if (count > max)
+            max = count;
+    }
+    return max > min + 1;
+}
+
 #define SENS_BALANCE_MAX_MOVES 4
 
 static __attribute__((noinline)) void balance_sens_assignments(void)
@@ -661,6 +678,9 @@ static __attribute__((noinline)) void balance_sens_assignments(void)
     for (u32 move = 0; move < SENS_BALANCE_MAX_MOVES; move++) {
         struct sens_balance_ctx ctx = {};
 
+        /* the walk visits every slot of the map */
+        if (!sens_assigned_unevenly())
+            break;
         bpf_for_each_map_elem(&sens_task_assignments, balance_sens_assignment_cb, &ctx, 0);
         if (!ctx.moved)
             break;
