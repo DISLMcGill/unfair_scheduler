@@ -1579,7 +1579,7 @@ static long pg_rb_cb(const struct bpf_dynptr *dynptr, void *ctx)
 
     /* Is a time-sensitive task waiting on a background task? */
     if (waiter_ctx && waiter_ctx->sens_class == 1 &&
-        owner_ctx && owner_ctx->sens_class == 0) {
+        owner_ctx && !owner_ctx->cgrp_sens_class) {
         u32 waiter_pid = ev.pid;
         u32 owner_pid = ev.owner_pid;
         u32 *existing_owner;

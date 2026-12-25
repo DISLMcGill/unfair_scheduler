@@ -20,7 +20,7 @@ class WaitEvent(ctypes.Structure):
                 ("is_acquire_event", ctypes.c_uint8), ("type", ctypes.c_uint8), ("pad", ctypes.c_uint8)]
 
 
-def report_wait(waiter, holder):
+def report_wait(waiter, holder, start=True):
     bpf = ctypes.CDLL(os.environ.get("LIBBPF_SO") or ctypes.util.find_library("bpf") or "libbpf.so.1", use_errno=True)
     bpf.user_ring_buffer__new.restype = bpf.user_ring_buffer__reserve.restype = ctypes.c_void_p
     fd = bpf.bpf_obj_get(POSTGRES_RB_PATH.encode())
@@ -29,7 +29,7 @@ def report_wait(waiter, holder):
     assert rb, os.strerror(ctypes.get_errno())
     sample = ctypes.c_void_p(bpf.user_ring_buffer__reserve(rb, ctypes.c_uint32(ctypes.sizeof(WaitEvent))))
     assert sample, os.strerror(ctypes.get_errno())
-    ctypes.memmove(sample, ctypes.byref(WaitEvent(lock=1, pid=waiter, owner_pid=holder, is_start=1)),
+    ctypes.memmove(sample, ctypes.byref(WaitEvent(lock=1, pid=waiter, owner_pid=holder, is_start=start)),
                    ctypes.sizeof(WaitEvent))
     bpf.user_ring_buffer__submit(rb, sample)
     bpf.user_ring_buffer__free(rb)
@@ -64,4 +64,38 @@ def test_long_boost_does_not_starve_sens(scheduler, layout, record_property):
     record_property("loop_cpu_shares", [round(x, 2) for x in shares])
     assert held > 0.8, f"the boosted holder got {held:.0%} of a CPU"
     assert min(shares) > 0.2, f"a time-sensitive loop starved next to the boosted holder: {shares}"
+    scheduler.assert_healthy()
+
+
+def test_boost_lasts_until_the_last_waiter_is_done(scheduler, layout, record_property):
+    """Two time-sensitive tasks wait for the same background holder, and one of them gives up. The
+    holder stays boosted for the other one, and starves again when nobody waits."""
+    if not os.path.exists(POSTGRES_RB_PATH):
+        pytest.skip("needs a build with LOCK_HINTING=1")
+    tasks = Procs()
+
+    def share(seconds=2):
+        time.sleep(0.5)
+        before = cpu_s(holder.pid)
+        time.sleep(seconds)
+        return round((cpu_s(holder.pid) - before) / seconds, 2)
+
+    try:
+        (holder,) = tasks.start(layout.bg, busy(30))
+        first, second = tasks.start(layout.hw, ["sleep", "60"], n=2)
+        with busy_loops(layout.hw, nproc(), busy(30)):
+            time.sleep(1)
+            report_wait(first.pid, holder.pid)
+            report_wait(second.pid, holder.pid)
+            both = share()
+            report_wait(first.pid, holder.pid, start=False)
+            one = share()
+            report_wait(second.pid, holder.pid, start=False)
+            none = share()
+    finally:
+        tasks.stop()
+    record_property("holder_cpu_shares", [both, one, none])
+    assert both > 0.8, f"the boosted holder got {both:.0%} of a CPU"
+    assert one > 0.8, f"the holder lost its boost with one waiter left: {one:.0%} of a CPU"
+    assert none < 0.1, f"the holder kept its boost with no waiter left: {none:.0%} of a CPU"
     scheduler.assert_healthy()
