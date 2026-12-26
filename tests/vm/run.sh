@@ -61,7 +61,7 @@ CMD="cd $(printf %q "$REPO") && ${SRC:+KERNEL_SRC_DIR=$(printf %q "$SRC") }"
 # paths, bpftool, ...). The guest shares the host's
 # root filesystem, so the paths are valid there.
 for v in PATH EXTRA_CFLAGS LIBBPF_LIBS BPFTOOL PKG_CONFIG_PATH PKG_CONFIG_SYSROOT_DIR \
-         PYTHONPATH UFS_NO_BUILD UFS_ARTIFACTS UFS_LOAD_MAX_S UFS_VERISTAT UFS_REQUIRE; do
+         PYTHONPATH UFS_NO_BUILD UFS_ARTIFACTS UFS_LOAD_MAX_S UFS_VERISTAT UFS_REQUIRE UFS_ALL_BUILDS; do
   [ -n "${!v:-}" ] && CMD+="$v=$(printf %q "${!v}") "
 done
 CMD+="tests/vm/guest.sh $(printf '%q ' "$@")"

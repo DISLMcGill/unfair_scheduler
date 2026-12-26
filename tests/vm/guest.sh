@@ -20,6 +20,20 @@ if [ -z "${UFS_NO_BUILD:-}" ]; then
   make vmlinux build loader KERNEL_SRC_DIR="$SRC" || exit 1
 fi
 
+# UFS_ALL_BUILDS=1: flip every 0/1 switch of the header, one at a time, and run
+# pytest with each build.
+if [ -n "${UFS_ALL_BUILDS:-}" ]; then
+  failed=
+  for b in $(awk '/^#ifndef/ {n=$2} /^#define/ && $2 == n && $3 ~ /^[01]$/ {print n "=" 1-$3}' scx_weightedcg.h); do
+    echo "=== build with $b"
+    make clean && make build loader KERNEL_SRC_DIR="$SRC" EXTRA_CFLAGS="${EXTRA_CFLAGS:-} -D$b" &&
+      python3 -m pytest "$@" || failed+=" $b"
+  done
+  make clean
+  echo "=== failed builds:${failed:- none}"
+  [ -z "$failed" ]; exit
+fi
+
 # Verifier statistics of every program (instructions, states, verification
 # time), to spot complexity regressions (such as hitting the jump limit). Needs a
 # sched_ext kernel, hence here and not on the host.

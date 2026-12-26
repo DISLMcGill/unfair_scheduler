@@ -3,7 +3,8 @@
 # sched_ext headers of their version (tests/vm/kernel-kit.sh): a current Debian
 # kernel, and two before Linux 7.1 changed scx_bpf_dsq_move_to_local(). Full
 # preemption, and voluntary on 6.18, the last LTS that offers it on x86 (from
-# 7.0 on only full and lazy, which behave the same for sched_ext).
+# 7.0 on only full and lazy, which behave the same for sched_ext). One more job
+# loads the scheduler with every build switch flipped (tests/vm/guest.sh).
 #
 # - push and pull request: offline harness tests, then quick tests and veristat
 # - on demand: quick and long tests
@@ -31,7 +32,7 @@ jobs:
       - run: make test-offline
 
   vm:
-    name: vm (${{ matrix.kernel }}, preempt=${{ matrix.preempt }})
+    name: vm (${{ matrix.kernel }}, preempt=${{ matrix.preempt }}${{ matrix.builds && ', all builds' }})
     needs: offline
     runs-on: ubuntu-26.04
     timeout-minutes: 120
@@ -45,6 +46,9 @@ jobs:
             preempt: full
           - kernel: mainline:6.18.68
             preempt: voluntary
+          - kernel: debian:7.3.4+deb13-amd64
+            preempt: full
+            builds: all
     steps:
       - uses: actions/checkout@v7
 
@@ -72,6 +76,7 @@ jobs:
           veristat --version
 
       - name: Tests in the VM
+        if: ${{ !matrix.builds }}
         env:
           MARK: ${{ github.event.inputs.mark || 'quick' }}
           UFS_VERISTAT: "1"
@@ -80,6 +85,14 @@ jobs:
         run: |
           tests/vm/run.sh --kit "${{ matrix.kernel }}" --append preempt=${{ matrix.preempt }} --cpus 4 --memory 8G -- \
             -m "$MARK" -rA --junitxml=results/ci/junit.xml
+
+      - name: All build switches
+        if: matrix.builds
+        env:
+          UFS_ALL_BUILDS: "1"
+        run: |
+          tests/vm/run.sh --kit "${{ matrix.kernel }}" --append preempt=${{ matrix.preempt }} --cpus 4 --memory 8G -- \
+            -rA tests/test_smoke.py::test_load_unload tests/test_lock_hinting.py
 
       - name: Artifacts
         if: always()
