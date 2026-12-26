@@ -10,6 +10,7 @@ from contextlib import contextmanager
 
 from . import skip
 from .cgroups import Cgroup, in_cgroup
+from .measure import SchedStat, voluntary_switches
 
 # Every workload ends by itself after UFS_LOAD_MAX_S (default 900 s): if the
 # driver hangs, time-sensitive busy loops would otherwise starve the background tier (sshd too)
@@ -59,6 +60,21 @@ class Procs:
             if set(self.pids) <= set(cg.procs()) or any(p.poll() is not None for p in self.procs):
                 return
             time.sleep(0.01)
+
+    def wait_busy(self, ms=50, timeout=30.0):
+        """Wait until every process has used MS of CPU time without sleeping. One that starts
+        still reads files, in a VM for up to a second."""
+        end = time.monotonic() + timeout
+        for pid in self.pids:
+            sleeps, cpu_ns = -1, 0
+            while True:
+                now, n = SchedStat.of(pid).cpu_ns, voluntary_switches(pid)
+                if n != sleeps:
+                    sleeps, cpu_ns = n, now
+                elif now - cpu_ns >= ms * 1e6:
+                    break
+                assert time.monotonic() < end, f"process {pid} is not busy after {timeout:.0f} s"
+                time.sleep(0.01)
 
     STOP_TIMEOUT_S = 60
 

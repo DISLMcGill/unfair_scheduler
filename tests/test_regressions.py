@@ -227,6 +227,7 @@ def test_sens_loops_cover_all_cpus(scheduler, layout, record_property):
     with busy_loops(layout.bg, nproc()):
         for _ in range(8):
             with busy_loops(layout.hw, nproc()) as sens:
+                sens.wait_busy()
                 time.sleep(0.5)
                 w = Window(layout.bg, layout.hw)
                 time.sleep(1.5)
@@ -249,7 +250,8 @@ def test_moved_sens_loop_does_not_let_bg_run(scheduler, layout, record_property)
     rounds = []
     with busy_loops(layout.bg, 1) as bg, busy_loops(layout.hw, 3, ["python3", "-c", SHORT_SENS]):
         for _ in range(8):
-            with busy_loops(layout.hw, nproc()):
+            with busy_loops(layout.hw, nproc()) as sens:
+                sens.wait_busy()
                 time.sleep(0.5)
                 before = SchedStat.of(bg.pids[0])
                 time.sleep(1.5)

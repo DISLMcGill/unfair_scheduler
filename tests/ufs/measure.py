@@ -109,3 +109,12 @@ class Window:
         self.elapsed = time.monotonic() - self.t0
         self.usage = [(cg.usage_usec() - u) / 1e6 for cg, u in zip(self.cgroups, self.u0)]
         return self.usage  # seconds of CPU per cgroup
+
+
+def voluntary_switches(pid: int) -> int:
+    """How often the process gave up the CPU to sleep, or -1 if it is gone."""
+    try:
+        status = Path(f"/proc/{pid}/status").read_text()
+    except OSError:
+        return -1
+    return int(status.split("\nvoluntary_ctxt_switches:")[1].split()[0])
