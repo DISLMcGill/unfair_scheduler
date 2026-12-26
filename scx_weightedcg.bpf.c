@@ -2851,7 +2851,7 @@ s32 BPF_STRUCT_OPS(select_cpu, struct task_struct *p, s32 prev_cpu, u64 wake_fla
                 if ( !is_idle && !can_kick )
                 {
 
-                    log("\tselect_cpu: pid %d cpu %u behind=%d (dsq_vtime=%llu)", cgc->sens_class, p->pid, tgt, is_behind, p->scx.dsq_vtime);
+                    log("\tselect_cpu: pid %d cpu %u behind=%d (dsq_vtime=%llu)", sens_class, p->pid, tgt, is_behind, p->scx.dsq_vtime);
                 }
                 #endif
                 
