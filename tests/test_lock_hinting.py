@@ -9,6 +9,7 @@ import time
 import pytest
 
 from ufs.load import Procs, busy, busy_loops, nproc
+from ufs.stats import assigned_cpu
 
 POSTGRES_RB_PATH = "/sys/fs/bpf/postgres_rb"
 
@@ -92,10 +93,13 @@ def test_boost_lasts_until_the_last_waiter_is_done(scheduler, layout, record_pro
             one = share()
             report_wait(second.pid, holder.pid, start=False)
             none = share()
+            assigned = [assigned_cpu(p.pid) for p in (first, holder)]
     finally:
         tasks.stop()
     record_property("holder_cpu_shares", [both, one, none])
     assert both > 0.8, f"the boosted holder got {both:.0%} of a CPU"
     assert one > 0.8, f"the holder lost its boost with one waiter left: {one:.0%} of a CPU"
     assert none < 0.1, f"the holder kept its boost with no waiter left: {none:.0%} of a CPU"
+    assert assigned[0] is not None
+    assert assigned[1] is None, "the holder keeps a CPU assigned after its boost"
     scheduler.assert_healthy()

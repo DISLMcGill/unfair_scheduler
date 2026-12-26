@@ -2064,7 +2064,8 @@ static __always_inline u32 sens_cpu_requeue(struct task_struct *p, struct task_c
 
     /* get_or_assign_sens_cpu() may assign a CPU with time-sensitive tasks: keep it second */
     if (!sens_can_stay_on(p, last) ||
-        get_or_assign_sens_cpu(p, (const struct cpumask *)p->cpus_ptr) >= nr_cpus)
+        (taskc->cgrp_sens_class &&
+         get_or_assign_sens_cpu(p, (const struct cpumask *)p->cpus_ptr) >= nr_cpus))
         return nr_cpus;
     cpuc = find_cpu_ctx(last);
     /* CPU-bound: ran for a slice since it last slept */
@@ -2085,6 +2086,9 @@ static u32 pick_cpu_to_kick_for_sens(struct task_struct *p, u32 hint_cpu,
                         bool *is_idle, bool *can_kick)
 {
     const struct cpumask *allowed = (const struct cpumask *)p->cpus_ptr;
+    struct task_ctx *taskc = bpf_task_storage_get(&task_ctx, p, 0, 0);
+    /* time-sensitive for a moment only, e.g. a boosted lock holder: no assignment */
+    bool brief = taskc && !taskc->cgrp_sens_class;
     u32 cpu;
     enum cpu_runcls cls;
 
@@ -2094,14 +2098,17 @@ static u32 pick_cpu_to_kick_for_sens(struct task_struct *p, u32 hint_cpu,
     *is_idle = false;
     *can_kick = false;
 
-    cpu = get_or_assign_sens_cpu(p, allowed);
-    /* no assignment (no task context or cgroup): stay, rather than an invalid CPU */
+    cpu = brief ? nr_cpus : get_or_assign_sens_cpu(p, allowed);
+    /* no assignment: stay, rather than an invalid CPU */
     if (cpu >= nr_cpus) {
         cpu = scx_bpf_task_cpu(p);
         if (!bpf_cpumask_test_cpu(cpu, allowed))
             cpu = bpf_cpumask_first(allowed);
     }
-    cpu = cpu_released(cpu) ? sens_cpu_elsewhere(p, cpu) : sens_cpu_or_last(p, cpu);
+    if (cpu_released(cpu) || (brief && cpu_cls(cpu, p->pid) == CPU_SENS))
+        cpu = sens_cpu_elsewhere(p, cpu);
+    else
+        cpu = sens_cpu_or_last(p, cpu);
 
     cls = cpu_cls(cpu, p->pid);
 

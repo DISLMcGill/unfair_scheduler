@@ -95,6 +95,15 @@ def cpu_counters(ncpus: int) -> list:
     return [rows[i] for i in range(ncpus)]
 
 
+def assigned_cpu(pid: int):
+    """The CPU that the scheduler assigned to the time-sensitive task PID, or None"""
+    for e in _bpftool("map", "dump", "id", str(find_map("sens_task_assignments"[:15]))):
+        e = e.get("formatted", e)
+        if _val(e["key"]) == pid:
+            return _val(e["value"]["cpu"])
+    return None
+
+
 # the per-CPU counters that must be at rest when no task of the test is left;
 # pi_boost_cnt exists only in LOCK_HINTING builds
 COUNTERS = ("sens_cnt", "bg_cnt", "bg_cnt_pending", "pi_boost_cnt")
