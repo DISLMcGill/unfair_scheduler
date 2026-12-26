@@ -2036,6 +2036,20 @@ static __always_inline bool sens_can_stay_on(struct task_struct *p, s32 cpu)
 }
 
 /*
+ * A time-sensitive task wakes up on its assigned CPU @cpu. If one runs there
+ * already, stay where @p last ran, unless one runs there, too.
+ */
+static __always_inline u32 sens_cpu_or_last(struct task_struct *p, u32 cpu)
+{
+    s32 last = scx_bpf_task_cpu(p);
+
+    if ((u32)last != cpu && cpu_cls(cpu, p->pid) == CPU_SENS && sens_can_stay_on(p, last) &&
+        cpu_cls(last, p->pid) != CPU_SENS)
+        return last;
+    return cpu;
+}
+
+/*
  * The CPU for a time-sensitive task that is enqueued again without having
  * slept: its current one. Of two CPU-bound tasks, one leaves it for a CPU
  * without time-sensitive work. nr_cpus: it cannot stay.
@@ -2087,8 +2101,7 @@ static u32 pick_cpu_to_kick_for_sens(struct task_struct *p, u32 hint_cpu,
         if (!bpf_cpumask_test_cpu(cpu, allowed))
             cpu = bpf_cpumask_first(allowed);
     }
-    if (cpu_released(cpu))
-        cpu = sens_cpu_elsewhere(p, cpu);
+    cpu = cpu_released(cpu) ? sens_cpu_elsewhere(p, cpu) : sens_cpu_or_last(p, cpu);
 
     cls = cpu_cls(cpu, p->pid);
 
@@ -2576,6 +2589,8 @@ static __always_inline s32 try_wake_assigned_sens(struct task_struct *p,
     if (cpu >= nr_cpus || !bpf_cpumask_test_cpu(cpu, p->cpus_ptr))
         return -1;
 
+    taskc->sens_cpu = cpu;
+    cpu = sens_cpu_or_last(p, cpu);
     target = find_cpu_ctx(cpu);
     /* don't wait behind a higher class */
     if (!target || cpu_released(cpu))
@@ -2586,7 +2601,6 @@ static __always_inline s32 try_wake_assigned_sens(struct task_struct *p,
 #if SENS_VTIME
     bool behind = sens_vtime_behind(p, taskc, cpu, target);
 #endif
-    taskc->sens_cpu = cpu;
     taskc->sel_cpu = nr_cpus;
     stat_inc(STAT_DIRECT_SENS);
 #if SENS_VTIME

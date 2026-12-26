@@ -394,3 +394,34 @@ def test_moved_sens_task_does_not_wait_for_its_turn(scheduler, layout, record_pr
         other.remove()
     record_property("ms_in_600_ms", round(ran))
     assert ran > 150, f"the moved task ran for {ran:.0f} ms of the first 600 ms, next to one busy loop"
+
+
+# a busy loop that blocks for a moment now and then, as on a page fault
+BLOCKING_LOOP = """
+import time
+while True:
+    end = time.perf_counter() + 0.06
+    while time.perf_counter() < end: pass
+    time.sleep(0.001)
+"""
+
+
+@pytest.mark.quick
+def test_woken_sens_task_returns_to_its_free_cpu(scheduler, layout, record_property):
+    """One time-sensitive loop per CPU, but two of them are assigned to one CPU, because sleeping
+    tasks are assigned to another. The loops spread, and stay spread after they block."""
+    last = sorted(os.sched_getaffinity(0))[-1]
+    if nproc() < 2:
+        skip("needs two CPUs")
+    with busy_loops(layout.bg, nproc()), \
+            busy_loops(layout.hw, 4, ["taskset", "-c", str(last), "sleep", "1000"]):
+        time.sleep(0.3)
+        with busy_loops(layout.hw, nproc(), ["python3", "-c", BLOCKING_LOOP]):
+            time.sleep(1)
+            w = Window(layout.bg)
+            time.sleep(4)
+            (bg,) = w.stop()
+        scheduler.assert_healthy()
+    share = bg / w.elapsed
+    record_property("bg_cpus", round(share, 3))
+    assert share < 0.25, f"background got {share:.2f} CPUs next to one time-sensitive loop per CPU"
