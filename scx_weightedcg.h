@@ -121,10 +121,6 @@ struct cgrp_stats {
 	u32			weight;
 };
 
-#ifndef DIR_ENQ
-#define DIR_ENQ 1
-#endif
-
 #ifndef DEBUG
 #define DEBUG 0
 #endif
