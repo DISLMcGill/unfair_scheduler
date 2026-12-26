@@ -226,6 +226,7 @@ struct task_ctx {
 
     u8      cgrp_sens_class; // base class from cgroup membership
     u8      sens_class;     // effective class, including PI promotion
+    u8      orphan;         // counted in nr_orphans
 
     /* self-demotion: time-sensitive until the task's own cgroup write has returned */
     u8      cgmove_hold;    // CGMOVE_HELD or CGMOVE_RELEASED, 0 = none
@@ -1201,6 +1202,46 @@ static struct cgrp_ctx *find_cgrp_ctx(struct cgroup *cgrp)
     return cgc;
 }
 
+/* rmdir has begun: such a cgroup gets no storage any more */
+static __always_inline bool cgroup_removed(struct cgroup *cgrp)
+{
+    return cgrp->self.refcnt.percpu_count_ptr & __PERCPU_REF_DEAD;
+}
+
+/* The closest ancestor of @cgrp with a cgrp_ctx, acquired */
+static struct cgroup *living_ancestor(struct cgroup *cgrp)
+{
+    int i;
+
+    bpf_for(i, 1, cgrp->level + 1) {
+        struct cgroup *anc = bpf_cgroup_ancestor(cgrp, cgrp->level - i);
+
+        if (!anc)
+            break;
+        if (bpf_cgrp_storage_get(&cgrp_ctx, anc, 0, 0))
+            return anc;
+        bpf_cgroup_release(anc);
+    }
+    return NULL;
+}
+
+/* tasks that were ending in a removed cgroup when the scheduler was loaded */
+static u32 nr_orphans;
+
+/* The cgroup of @p, acquired; for an orphan the closest one that is left */
+static __always_inline struct cgroup *task_cgroup(struct task_struct *p)
+{
+    struct cgroup *cgrp = scx_bpf_task_cgroup(p), *anc;
+
+    if (!READ_ONCE(nr_orphans) || bpf_cgrp_storage_get(&cgrp_ctx, cgrp, 0, 0))
+        return cgrp;
+    anc = living_ancestor(cgrp);
+    if (!anc)
+        return cgrp;
+    bpf_cgroup_release(cgrp);
+    return anc;
+}
+
 static struct cgrp_ctx *find_ancestor_cgrp_ctx(struct cgroup *cgrp, int level)
 {
     struct cgrp_ctx *cgc;
@@ -1917,7 +1958,7 @@ static u32 get_or_assign_sens_cpu(struct task_struct *p,
     if (cpu < nr_cpus && bpf_cpumask_test_cpu((s32)cpu, allowed))
         return cpu;
 
-    cgrp = scx_bpf_task_cgroup(p);
+    cgrp = task_cgroup(p);
     cpu = assign_sens_cpu(p, cgrp, taskc, false);
     bpf_cgroup_release(cgrp);
 
@@ -2806,7 +2847,7 @@ s32 BPF_STRUCT_OPS(select_cpu, struct task_struct *p, s32 prev_cpu, u64 wake_fla
     struct cgroup *cgrp;
     struct cgrp_ctx *cgc;
 
-    cgrp = scx_bpf_task_cgroup(p);
+    cgrp = task_cgroup(p);
     cgc = find_cgrp_ctx(cgrp);
 
     u8 sens_class = taskc->sens_class;
@@ -3151,7 +3192,7 @@ void BPF_STRUCT_OPS(enqueue, struct task_struct *p, u64 enq_flags)
         return;
     }
 
-    cgrp = scx_bpf_task_cgroup(p);
+    cgrp = task_cgroup(p);
 
     cgc = find_cgrp_ctx(cgrp);
     if (!cgc)
@@ -3474,7 +3515,7 @@ static void update_active_weight_sums(struct cgroup *cgrp, bool runnable)
 
 void BPF_STRUCT_OPS(runnable, struct task_struct *p, u64 enq_flags)
 {
-    struct cgroup *cgrp = scx_bpf_task_cgroup(p);
+    struct cgroup *cgrp = task_cgroup(p);
 
 #if DEBUG
     struct cgrp_ctx *cgc = find_cgrp_ctx(cgrp);
@@ -3492,7 +3533,7 @@ void BPF_STRUCT_OPS(running, struct task_struct *p)
     struct cpu_ctx *cpuc;
 
     /* Update per-CPU current cgid immediately for selected CPU */
-    cgrp = scx_bpf_task_cgroup(p);
+    cgrp = task_cgroup(p);
     cgc = find_cgrp_ctx(cgrp);
 
     u32 cpu = bpf_get_smp_processor_id();
@@ -3710,7 +3751,7 @@ void BPF_STRUCT_OPS(stopping, struct task_struct *p, bool runnable)
         goto log_and_out;
     }
 
-    cgrp = scx_bpf_task_cgroup(p);
+    cgrp = task_cgroup(p);
     cgc = find_cgrp_ctx(cgrp);
 
     u64 cgid = cgrp ? cgrp->kn->id : 0;
@@ -3840,7 +3881,7 @@ void BPF_STRUCT_OPS(quiescent, struct task_struct *p, u64 deq_flags)
     struct cgrp_ctx *cgc;
     struct cgroup *cgrp;
 
-    cgrp = scx_bpf_task_cgroup(p);
+    cgrp = task_cgroup(p);
     update_active_weight_sums(cgrp, false);
 
     cgc = find_cgrp_ctx(cgrp);
@@ -4445,6 +4486,7 @@ pick_next_cgroup:
 s32 BPF_STRUCT_OPS(init_task, struct task_struct *p,
         struct scx_init_task_args *args)
 {
+    struct cgroup *cgrp = args->cgroup, *anc = NULL;
     struct task_ctx *taskc;
     struct cgrp_ctx *cgc;
 
@@ -4484,8 +4526,20 @@ s32 BPF_STRUCT_OPS(init_task, struct task_struct *p,
     taskc->sens_vtime_cpu     = nr_cpus;
 #endif
 
-    if (!(cgc = find_cgrp_ctx(args->cgroup)))
+    /* a task that has ended or is about to may still be in a removed cgroup when we load */
+    taskc->orphan = !bpf_cgrp_storage_get(&cgrp_ctx, cgrp, 0, 0) && !args->fork && cgroup_removed(cgrp);
+    if (taskc->orphan) {
+        __sync_fetch_and_add(&nr_orphans, 1);
+        /* the verifier does not trust args->cgroup */
+        anc = living_ancestor(p->cgroups->dfl_cgrp);
+        if (anc)
+            cgrp = anc;
+    }
+    if (!(cgc = find_cgrp_ctx(cgrp))) {
+        if (anc)
+            bpf_cgroup_release(anc);
         return -ENOENT;
+    }
 
     taskc->cgrp_sens_class = task_base_sens_class(p, cgc->sens_class);
     taskc->sens_class = taskc->cgrp_sens_class;
@@ -4498,14 +4552,16 @@ s32 BPF_STRUCT_OPS(init_task, struct task_struct *p,
             (u32)cgc->sens_class);
     #endif /* DEBUG */
 
-    if (cgc->sens_class)
+    if (cgc->sens_class && !taskc->orphan)
     {
-        taskc->sens_cpu = assign_sens_cpu(p, args->cgroup, taskc, true);
+        taskc->sens_cpu = assign_sens_cpu(p, cgrp, taskc, true);
         log("\tinit_task: time-sensitive task %d allocated to CPU %u", 1, p->pid, taskc->sens_cpu);
     }
 
     p->scx.dsq_vtime = cgc->tvtime_now;
 
+    if (anc)
+        bpf_cgroup_release(anc);
     return 0;
 }
 
@@ -4530,8 +4586,8 @@ int BPF_STRUCT_OPS_SLEEPABLE(cgroup_init, struct cgroup *cgrp,
 
     cgc = bpf_cgrp_storage_get(&cgrp_ctx, cgrp, 0,
                 BPF_LOCAL_STORAGE_GET_F_CREATE);
-    /* removed but still online for sched_ext: no storage, no tasks, cgroup_exit() follows */
-    if (!cgc && (cgrp->self.refcnt.percpu_count_ptr & __PERCPU_REF_DEAD))
+    /* removed but still online for sched_ext: no storage, at most orphans, cgroup_exit() follows */
+    if (!cgc && cgroup_removed(cgrp))
         return 0;
     if (!cgc) {
         init_error("cgroup_init: cgrp_ctx allocation failed for cgroup %llu", cgid);
@@ -4755,13 +4811,16 @@ void BPF_STRUCT_OPS(exit_task, struct task_struct *p, struct scx_exit_task_args 
     }
 #if LOCAL_PARTITIONS
     if (taskc->in_fallback) {
-        struct cgroup *cgrp = scx_bpf_task_cgroup(p);
+        struct cgroup *cgrp = task_cgroup(p);
         struct cgrp_ctx *cgc = find_cgrp_ctx(cgrp);
         if (cgc)
             leave_fallback(taskc, cgc);
         bpf_cgroup_release(cgrp);
     }
 #endif
+
+    if (taskc->orphan)
+        __sync_fetch_and_sub(&nr_orphans, 1);
 
     if (taskc->sens_cpu < nr_cpus)
         release_sens_cpu_assignment(p, taskc);

@@ -4,6 +4,7 @@ import json
 import subprocess
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -126,6 +127,23 @@ def test_load_while_cgroups_are_removed(scheduler, layout, record_property):
         for t in threads:
             t.join()
     record_property("cgroups_removed", sum(removed))
+
+
+def test_load_with_a_zombie_in_a_removed_cgroup(scheduler, layout):
+    """A process has ended, but its parent has not collected it, and its cgroup is gone.
+    Up to Linux 6.18, the kernel still calls init_task() for it when a scheduler loads."""
+    cg = layout.child("zombie")
+    zombie = in_cgroup(cg, ["true"])
+    try:
+        while Path(f"/proc/{zombie.pid}/stat").read_text().rsplit(") ", 1)[1][0] != "Z":
+            time.sleep(0.01)
+        cg.remove()
+        scheduler.stop()
+        scheduler.start()
+        scheduler.assert_healthy("after a load with a zombie in a removed cgroup")
+    finally:
+        zombie.wait()
+    scheduler.assert_healthy("after the zombie is gone")
 
 
 def _pinned_map_id(path):
