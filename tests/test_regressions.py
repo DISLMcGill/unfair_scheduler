@@ -425,3 +425,21 @@ def test_woken_sens_task_returns_to_its_free_cpu(scheduler, layout, record_prope
     share = bg / w.elapsed
     record_property("bg_cpus", round(share, 3))
     assert share < 0.25, f"background got {share:.2f} CPUs next to one time-sensitive loop per CPU"
+
+
+@pytest.mark.quick
+def test_changes_of_running_sens_tasks(scheduler, layout, record_property):
+    """One time-sensitive loop per CPU, and the driver keeps changing their nice values. The kernel
+    reports this on the driver's CPU; background tasks still get no CPU time."""
+    with busy_loops(layout.bg, nproc()), busy_loops(layout.hw, nproc()) as loops:
+        time.sleep(1)
+        w = Window(layout.bg)
+        for i in range(800):
+            for pid in loops.pids:
+                os.setpriority(os.PRIO_PROCESS, pid, i % 2)
+            time.sleep(0.005)
+        (bg,) = w.stop()
+        scheduler.assert_healthy()
+    share = bg / w.elapsed
+    record_property("bg_cpus", round(share, 3))
+    assert share < 0.05, f"background got {share:.2f} CPUs next to one time-sensitive loop per CPU"

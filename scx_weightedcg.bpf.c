@@ -3550,7 +3550,7 @@ void BPF_STRUCT_OPS(running, struct task_struct *p)
     cgrp = task_cgroup(p);
     cgc = find_cgrp_ctx(cgrp);
 
-    u32 cpu = bpf_get_smp_processor_id();
+    u32 cpu = scx_bpf_task_cpu(p); /* not the current one if another CPU changes a running task */
     cpuc = find_cpu_ctx(cpu);
 
     if (cpuc && cpuc->sens_claim_pid == p->pid)
@@ -3754,7 +3754,7 @@ void BPF_STRUCT_OPS(stopping, struct task_struct *p, bool runnable)
     struct cgroup *cgrp;
     struct cgrp_ctx *cgc;
 
-    u32 cpu = bpf_get_smp_processor_id();
+    u32 cpu = scx_bpf_task_cpu(p); /* not the current one if another CPU changes a running task */
     struct cpu_ctx *cpuc = find_cpu_ctx(cpu);
 
 
