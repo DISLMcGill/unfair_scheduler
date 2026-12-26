@@ -4,6 +4,7 @@ ejecting the scheduler) before its fix."""
 import ctypes
 import os
 import platform
+import signal
 import subprocess
 import threading
 import time
@@ -364,3 +365,32 @@ def test_bg_tasks_use_all_cpus(scheduler, layout, record_property):
     share = bg / (nproc() * w.elapsed)
     record_property("bg_share", round(share, 3))
     assert share > 0.9, f"the background tasks got {share:.0%} of the CPUs"
+
+
+@pytest.mark.quick
+def test_moved_sens_task_does_not_wait_for_its_turn(scheduler, layout, record_property):
+    """A sleeping time-sensitive task moves to a time-sensitive cgroup that has used much CPU time on
+    another CPU. It must share its CPU with the busy loop there right after it wakes up."""
+    cpus = sorted(os.sched_getaffinity(0))[-2:]
+    if len(cpus) < 2:
+        skip("needs two CPUs")
+    pinned = lambda cpu: ["taskset", "-c", str(cpu), *BUSY]
+    other = layout.child("hw_other")
+    try:
+        with busy_loops(layout.hw, 1, pinned(cpus[1])):
+            time.sleep(3)
+            with busy_loops(layout.hw, 1, pinned(cpus[0])), busy_loops(other, 1, pinned(cpus[0])) as moved:
+                time.sleep(0.5)
+                pid = moved.pids[0]
+                os.kill(pid, signal.SIGSTOP)
+                time.sleep(0.2)
+                layout.hw.add(pid)
+                before = SchedStat.of(pid)
+                os.kill(pid, signal.SIGCONT)
+                time.sleep(0.6)
+                ran = (SchedStat.of(pid) - before).cpu_ns / 1e6
+        scheduler.assert_healthy()
+    finally:
+        other.remove()
+    record_property("ms_in_600_ms", round(ran))
+    assert ran > 150, f"the moved task ran for {ran:.0f} ms of the first 600 ms, next to one busy loop"

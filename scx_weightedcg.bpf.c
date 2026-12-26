@@ -4659,10 +4659,21 @@ void BPF_STRUCT_OPS(cgroup_move, struct task_struct *p,
 
     was_sens = task_base_sens_class(p, from_cgc->sens_class);
 
-    delta = (s64)(p->scx.dsq_vtime - from_cgc->tvtime_now);
-    p->scx.dsq_vtime = to_cgc->tvtime_now + delta;
-
     struct task_ctx *taskc = bpf_task_storage_get(&task_ctx, p, 0, 0);
+
+#if SENS_VTIME
+    /* the vtime of a time-sensitive task is on a CPU's clock, not on its cgroup's: keep it */
+    if (!from_cgc->sens_class || !to_cgc->sens_class)
+#endif
+    {
+        delta = (s64)(p->scx.dsq_vtime - from_cgc->tvtime_now);
+        p->scx.dsq_vtime = to_cgc->tvtime_now + delta;
+#if SENS_VTIME
+        if (taskc)
+            taskc->sens_vtime_cpu = nr_cpus;
+#endif
+    }
+
     if ( !taskc ) return;
 #if LOCAL_PARTITIONS
     leave_fallback(taskc, from_cgc);
