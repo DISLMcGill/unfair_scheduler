@@ -8,7 +8,8 @@ import pytest
 
 from ufs import sched as scx
 from ufs import skip
-from ufs.load import busy_loops, have, nproc, require, stress_ng
+from ufs.cgroups import Cgroup
+from ufs.load import Procs, busy_loops, have, nproc, require, stress_ng
 from ufs.stats import BPFTOOL
 
 pytestmark = pytest.mark.quick
@@ -54,3 +55,24 @@ def test_stress_ng_mix(scheduler, layout, artifacts):
         out, _ = p.communicate(timeout=120)
         (artifacts / f"stress-ng-{i}.log").write_bytes(out)
     scheduler.assert_healthy()
+
+
+def test_warning_without_cpu_controller(scheduler, layout):
+    """The scheduler doesn't see a cgroup without the cpu controller. The loader says so, once, and
+    not for an empty one or one that is not time-sensitive."""
+    top = layout.child("nocpu")
+    cgroups = [Cgroup(top.path / name).create() for name in ("hw", "hw_empty", "lw")]
+    warned = lambda name: scheduler.out.text().count(f"WARNING: {top.path}/{name} has no cpu controller")
+    loops = Procs()
+    try:
+        for cg in (cgroups[0], cgroups[2]):
+            loops.start(cg, ["sleep", "60"])
+        end = time.monotonic() + 15
+        while not warned("hw") and time.monotonic() < end:
+            time.sleep(0.2)
+        time.sleep(12)  # the loader looks every 10 s
+        assert [warned(name) for name in ("hw", "hw_empty", "lw")] == [1, 0, 0]
+        scheduler.assert_healthy()
+    finally:
+        loops.stop()
+        top.remove()

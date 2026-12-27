@@ -16,9 +16,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
-#if LOCK_HINTING
+#include <dirent.h>
 #include <sys/stat.h>
-#endif
 
 
 #ifndef FILEID_KERNFS
@@ -79,6 +78,77 @@ static int set_names(struct scx_weightedcg_bpf *skel, const char *list)
 		list += len + (list[len] == ',');
 	}
 	return 0;
+}
+
+/* The rule of cgroup_named() in the BPF program: 1 time-sensitive, -1 excluded, 0 neither */
+static int cgroup_named(const struct cg_name *e, const char *name)
+{
+	int cls = 0;
+
+	for (int i = 0; i < NAMES_MAX && e[i].name[0]; i++) {
+		if (e[i].match == MATCH_EXCLUDE && strstr(name, e[i].name))
+			return -1;
+		if ((e[i].match == MATCH_WHOLE && !strcmp(name, e[i].name)) ||
+		    (e[i].match == MATCH_PREFIX && !strncmp(name, e[i].name, strlen(e[i].name))))
+			cls = 1;
+	}
+	return cls;
+}
+
+static bool has_tasks(const char *cgroup)
+{
+	char path[PATH_MAX], line[64];
+	bool ret = false;
+	FILE *f;
+
+	snprintf(path, sizeof(path), "%s/cgroup.events", cgroup);
+	f = fopen(path, "r");
+	while (f && !ret && fgets(line, sizeof(line), f))
+		ret = !strcmp(line, "populated 1\n");
+	if (f)
+		fclose(f);
+	return ret;
+}
+
+/*
+ * The kernel shows the scheduler only cgroups with the cpu controller. Without it, the
+ * tasks of a time-sensitive cgroup run in the background, so warn once about each.
+ */
+static void warn_no_cpu_controller(const struct cg_name *names, const char *cgroup)
+{
+	static ino_t warned[16];
+	static unsigned int nr_warned;
+	char path[PATH_MAX];
+	struct dirent *d;
+	struct stat st;
+	DIR *dir = opendir(cgroup);
+
+	usleep(1000);	/* the loader is time-sensitive: let others run in between */
+	while (dir && nr_warned < 16 && (d = readdir(dir))) {
+		bool known = false;
+		int cls;
+
+		if (d->d_type != DT_DIR || d->d_name[0] == '.' ||
+		    snprintf(path, sizeof(path), "%s/%s/cpu.weight", cgroup, d->d_name) >= (int)sizeof(path))
+			continue;
+		cls = cgroup_named(names, d->d_name);
+		if (cls > 0 && access(path, F_OK)) {
+			*strrchr(path, '/') = '\0';
+			for (unsigned int i = 0; i < nr_warned; i++)
+				known |= warned[i] == d->d_ino;
+			if (!known && has_tasks(path)) {
+				warned[nr_warned++] = d->d_ino;
+				fprintf(stderr, "WARNING: %s has no cpu controller, so its tasks run in the background: "
+					"echo +cpu > %s/cgroup.subtree_control\n", path, cgroup);
+			}
+		} else if (!cls) {
+			*strrchr(path, '/') = '\0';
+			if (!stat(path, &st) && st.st_nlink > 2)	/* it has children */
+				warn_no_cpu_controller(names, path);
+		}
+	}
+	if (dir)
+		closedir(dir);
 }
 
 static inline double ns_to_s(uint64_t ns) { return (double)ns / 1e9; }
@@ -436,6 +506,8 @@ restart:
 		read_cgrp_stats( skel );
 		
 		fflush(stdout);
+		if (seq % 5 == 1)
+			warn_no_cpu_controller((const struct cg_name *)skel->rodata->sens_names, "/sys/fs/cgroup");
 
 		nanosleep(&intv_ts, NULL);
 	}
