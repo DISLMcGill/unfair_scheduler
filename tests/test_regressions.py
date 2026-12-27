@@ -6,6 +6,7 @@ import os
 import platform
 import signal
 import subprocess
+import tempfile
 import threading
 import time
 
@@ -13,7 +14,7 @@ import pytest
 
 from ufs import limits, skip
 from ufs.load import BUSY, Procs, affinity_hopper, busy, busy_loops, nproc, require, stress_ng
-from ufs.measure import SchedStat, Window, last_cpu
+from ufs.measure import SchedStat, Window, delta, last_cpu, snapshot
 
 
 @pytest.mark.quick
@@ -102,6 +103,45 @@ def test_kthreads_run_under_sens_saturation(scheduler, layout, record_property):
         waited = time.monotonic() - t0
     record_property("grace_period_s", round(waited, 3))
     assert ok, f"no RCU grace period in {waited:.1f}s of time-sensitive saturation: kernel threads starve"
+
+
+APPEND = """
+import os, sys, time
+with open(sys.argv[1], "wb", buffering=0) as f:
+    end = time.monotonic() + 5
+    while time.monotonic() < end:
+        f.write(b"x" * 1000)
+        os.fsync(f.fileno())
+"""
+
+
+@pytest.mark.quick
+def test_interrupted_kthread_goes_first(scheduler, layout, record_property):
+    """Time-sensitive tasks append to files and sync them, next to a busy loop per CPU. The journal
+    thread of the file system wakes another kernel thread for each disk request, which interrupts
+    it. It must not wait behind the busy loops then."""
+    journals = [int(p) for p in subprocess.run(["pgrep", "^jbd2/"], stdout=subprocess.PIPE).stdout.split()]
+    if not journals:
+        pytest.skip("no file system with a journal thread (ext4)")  # also in the CI: its VMs have no disk
+    writers = Procs()
+    with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp, busy_loops(layout.hw, nproc()):
+        time.sleep(0.5)
+        before = snapshot(journals)
+        try:
+            for i in range(3):
+                writers.start(layout.hw, ["python3", "-c", APPEND, f"{tmp}/{i}"])
+            for p in writers.procs:
+                p.wait(timeout=30)
+        finally:
+            writers.stop()
+        ran = delta(before, snapshot(journals)).values()
+        scheduler.assert_healthy()
+    slices, waited = sum(s.slices for s in ran), sum(s.wait_ns for s in ran)
+    if slices < 100:
+        pytest.skip("/var/tmp is not on a file system with a journal thread")
+    ms = waited / slices / 1e6
+    record_property("wait_ms", round(ms, 3))
+    assert ms < 0.5, f"the journal thread waited {ms:.1f} ms for a CPU each time"
 
 
 @pytest.mark.long

@@ -2683,7 +2683,8 @@ static __always_inline s32 kthread_select_cpu(struct task_struct *p,
  * A woken kernel thread preempts whatever runs, time-sensitive tasks included.
  * A requeued one (its slice ended) preempts only background work; on a
  * time-sensitive CPU it queues behind the time-sensitive tasks, so it cannot
- * keep pushing them aside.
+ * keep pushing them aside. If another kernel thread interrupted it before it
+ * used up a slice, it goes first.
  */
 static __always_inline void kthread_enqueue(struct task_struct *p,
                                             struct task_ctx *taskc,
@@ -2697,6 +2698,8 @@ static __always_inline void kthread_enqueue(struct task_struct *p,
 #endif
     if ((enq_flags & SCX_ENQ_WAKEUP) || cpu_cls((u32)cpu, p->pid) == CPU_BG)
         enq_flags |= SCX_ENQ_HEAD | SCX_ENQ_PREEMPT;
+    else if (p->se.sum_exec_runtime - taskc->slept_exec_ns < task_slice_ns)
+        enq_flags |= SCX_ENQ_HEAD;
 
     /* The CPU has already picked idle. Inserting the last runnable
      * thread locally will not by itself trigger another scheduling pass. */
