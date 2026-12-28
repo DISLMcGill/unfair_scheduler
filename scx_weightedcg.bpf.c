@@ -1208,12 +1208,12 @@ static __always_inline bool cgroup_removed(struct cgroup *cgrp)
     return cgrp->self.refcnt.percpu_count_ptr & __PERCPU_REF_DEAD;
 }
 
-/* The closest ancestor of @cgrp with a cgrp_ctx, acquired */
+/* @cgrp or its closest ancestor with a cgrp_ctx, acquired; a task that is being forked is in the root */
 static struct cgroup *living_ancestor(struct cgroup *cgrp)
 {
     int i;
 
-    bpf_for(i, 1, cgrp->level + 1) {
+    bpf_for(i, 0, cgrp->level + 1) {
         struct cgroup *anc = bpf_cgroup_ancestor(cgrp, cgrp->level - i);
 
         if (!anc)
@@ -1225,7 +1225,7 @@ static struct cgroup *living_ancestor(struct cgroup *cgrp)
     return NULL;
 }
 
-/* tasks that were ending in a removed cgroup when the scheduler was loaded */
+/* tasks in a cgroup without a cgrp_ctx, see init_task() */
 static u32 nr_orphans;
 
 /* The cgroup of @p, acquired; for an orphan the closest one that is left */
@@ -4550,8 +4550,11 @@ s32 BPF_STRUCT_OPS(init_task, struct task_struct *p,
     taskc->sens_vtime_cpu     = nr_cpus;
 #endif
 
-    /* a task that has ended or is about to may still be in a removed cgroup when we load */
-    taskc->orphan = !bpf_cgrp_storage_get(&cgrp_ctx, cgrp, 0, 0) && !args->fork && cgroup_removed(cgrp);
+    /*
+     * When we load, a task that has ended or is about to may still be in a removed cgroup. When we
+     * unload, there is no cgroup_init() for new cgroups any more, but still an init_task() for new tasks.
+     */
+    taskc->orphan = !bpf_cgrp_storage_get(&cgrp_ctx, cgrp, 0, 0) && (args->fork || cgroup_removed(cgrp));
     if (taskc->orphan) {
         __sync_fetch_and_add(&nr_orphans, 1);
         /* the verifier does not trust args->cgroup */

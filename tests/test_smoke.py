@@ -2,6 +2,8 @@
 
 import os
 import shutil
+import subprocess
+import sys
 import time
 
 import pytest
@@ -28,6 +30,52 @@ def test_load_unload(scheduler):
     scheduler.assert_healthy()
     scheduler.stop()
     assert scx.state() == "disabled"
+
+
+FORKS_IN_NEW_CGROUPS = """
+import os, signal, sys
+stop, forks, failed, old = [], 0, [], None
+signal.signal(signal.SIGTERM, lambda *_: stop.append(1))
+print("running", flush=True)
+while not stop:
+    new = f"{sys.argv[1]}/{forks}"
+    os.mkdir(new)
+    open(new + "/cgroup.procs", "w").write("0")
+    if old:
+        os.rmdir(old)
+    old = new
+    try:
+        pid = os.fork()
+        if not pid:
+            os._exit(0)
+        os.waitpid(pid, 0)
+    except OSError as e:
+        failed.append(str(e))
+    forks += 1
+print(forks, failed)
+"""
+
+
+def test_fork_in_a_new_cgroup_while_unloading(scheduler, layout, record_property):
+    """The scheduler doesn't hear of a cgroup that is created while it unloads. New processes must
+    start there nevertheless; systemd could not start a service."""
+    top = layout.child("new")
+    top.child("first")  # switches the cpu controller on
+    p = subprocess.Popen([sys.executable, "-c", FORKS_IN_NEW_CGROUPS, str(top.path)], stdout=subprocess.PIPE, text=True)
+    try:
+        assert p.stdout.readline() == "running\n"
+        for _ in range(10):
+            time.sleep(0.5)
+            scheduler.assert_healthy()
+            scheduler.restart()
+        p.terminate()
+        forks, failed = p.communicate(timeout=30)[0].split(maxsplit=1)
+    finally:
+        p.kill()
+        p.wait()
+    record_property("forks", int(forks))
+    assert failed.strip() == "[]"
+    scheduler.assert_healthy()
 
 
 def test_restart_under_load(scheduler, layout):
