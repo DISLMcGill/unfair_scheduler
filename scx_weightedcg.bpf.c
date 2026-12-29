@@ -3193,6 +3193,15 @@ static int starve_guard_timerfn(void *map, int *key, struct guard_timer_val *val
     return 0;
 }
 
+/* A time-sensitive task was interrupted by a kernel thread: with a new slice each time, the background
+ * tasks in the local DSQ would never run. Not inlined: enqueue() is close to the stack limit. */
+static __noinline bool local_bg_goes_first(u32 cpu, u64 enq_flags)
+{
+    struct cpu_ctx *cpuc = find_cpu_ctx(cpu);
+
+    return cpuc && cpuc->bg_local_nr && !(enq_flags & SCX_ENQ_WAKEUP) && cpu == bpf_get_smp_processor_id();
+}
+
 void BPF_STRUCT_OPS(enqueue, struct task_struct *p, u64 enq_flags)
 {
     struct task_ctx *taskc;
@@ -3309,6 +3318,8 @@ void BPF_STRUCT_OPS(enqueue, struct task_struct *p, u64 enq_flags)
         /* starvation guard: queue behind starved local background tasks */
         if (tgtc && tgtc->guard_no_head)
             sens_flags &= ~SCX_ENQ_HEAD;
+        if (local_bg_goes_first(tgt, enq_flags))
+            sens_flags &= ~(SCX_ENQ_HEAD | SCX_ENQ_PREEMPT);
         
 #if WEIGHTED_FALLBACK_DSQ
         taskc->fallback_weighted = 0;
@@ -3585,8 +3596,10 @@ void BPF_STRUCT_OPS(running, struct task_struct *p)
 #endif
 
         /* starvation guard: touch a task the timer moved, or a background task leaving a flagged CPU */
-        bool guard_flagged = bg_local_dec(taskc);
-        if (taskc->starve_touch || (guard_flagged && !sens_class))
+        bool was_local = taskc->bg_local, guard_flagged = bg_local_dec(taskc);
+        /* or one from select_cpu(), if a time-sensitive task waits for this CPU by now */
+        if (taskc->starve_touch || (guard_flagged && !sens_class) ||
+            (was_local && !sens_class && cpuc && READ_ONCE(cpuc->sens_cnt)))
             guard_touch(taskc, cpu);
         
         if (counted_cpu(taskc) == nr_cpus)
