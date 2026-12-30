@@ -76,11 +76,8 @@ SYS_MEMBARRIER = {"x86_64": 324, "aarch64": 283}
 MEMBARRIER_CMD_QUERY, MEMBARRIER_CMD_GLOBAL = 0, 1
 
 
-@pytest.mark.quick
-def test_kthreads_run_under_sens_saturation(scheduler, layout, record_property):
-    """An RCU grace period, which needs the RCU kthreads, ends while time-sensitive busy
-    loops saturate every CPU. With kernel threads in the background tier, it waited for
-    the end of the saturation; after 21 s RCU reported a stall."""
+def grace_period_starter():
+    """A function that starts a wait for a grace period and returns the event of its end"""
     nr = SYS_MEMBARRIER.get(platform.machine())
     if nr is None:
         skip(f"no membarrier syscall number for {platform.machine()}")
@@ -88,21 +85,59 @@ def test_kthreads_run_under_sens_saturation(scheduler, layout, record_property):
     cmds = libc.syscall(nr, MEMBARRIER_CMD_QUERY, 0, 0)
     if cmds < 0 or not cmds & MEMBARRIER_CMD_GLOBAL:
         skip("membarrier(MEMBARRIER_CMD_GLOBAL) not available (nohz_full?)")
-    done = threading.Event()
 
-    def grace_period():
-        libc.syscall(nr, MEMBARRIER_CMD_GLOBAL, 0, 0)
-        done.set()
+    def start():
+        done = threading.Event()
 
+        def wait():
+            libc.syscall(nr, MEMBARRIER_CMD_GLOBAL, 0, 0)
+            done.set()
+
+        # a thread: synchronize_rcu() cannot be interrupted, and returns once the loops stop
+        threading.Thread(target=wait, daemon=True).start()
+        return done
+
+    return start
+
+
+@pytest.mark.quick
+def test_kthreads_run_under_sens_saturation(scheduler, layout, record_property):
+    """An RCU grace period, which needs the RCU kthreads, ends while time-sensitive busy
+    loops saturate every CPU. With kernel threads in the background tier, it waited for
+    the end of the saturation; after 21 s RCU reported a stall."""
+    start_grace_period = grace_period_starter()
     with busy_loops(layout.hw, nproc()):
         time.sleep(0.5)
         t0 = time.monotonic()
-        # a thread: synchronize_rcu() cannot be interrupted, and returns once the loops stop
-        threading.Thread(target=grace_period, daemon=True).start()
-        ok = done.wait(limits.KTHREAD_WAIT_S)
+        ok = start_grace_period().wait(limits.KTHREAD_WAIT_S)
         waited = time.monotonic() - t0
     record_property("grace_period_s", round(waited, 3))
     assert ok, f"no RCU grace period in {waited:.1f}s of time-sensitive saturation: kernel threads starve"
+
+
+# The kernel looks up a path inside one RCU read-side section. /dev is in memory; the root file system of a
+# VM is not, and the lookup would sleep.
+STAT = "import os\nos.chdir('/dev')\nwhile True: os.stat('./' * 2000)"
+
+
+@pytest.mark.quick
+def test_starved_task_leaves_its_rcu_section(scheduler, layout, record_property):
+    """Background tasks are preempted inside an RCU read-side section and starve. They must get the
+    time to leave it: after 21 s without a grace period, the kernel ejected the scheduler."""
+    start_grace_period = grace_period_starter()
+    bg = Procs()
+    try:
+        bg.start(layout.bg, ["python3", "-c", STAT], 4 * nproc())
+        bg.wait_busy()
+        with busy_loops(layout.hw, nproc()):
+            t0 = time.monotonic()
+            ok = start_grace_period().wait(20)
+            waited = time.monotonic() - t0
+            scheduler.assert_healthy()
+        record_property("grace_period_s", round(waited, 3))
+        assert ok, f"no RCU grace period in {waited:.1f}s"
+    finally:
+        bg.stop()
 
 
 APPEND = """

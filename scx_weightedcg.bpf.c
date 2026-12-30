@@ -24,6 +24,8 @@ u64 hz_jiffies0, hz_ms0;	/* kernel_hz(): jiffies and time at init */
 #define GUARD_TICK_NS		(5000ULL * 1000 * 1000)	/* timer period; touch by threshold + 5 s */
 #define GUARD_SCAN_MAX		4096	/* tasks inspected per DSQ and tick */
 #define GUARD_MAX_TOUCH		1024	/* tasks touched per tick */
+#define GUARD_RCU_SLICE_NS	(1000ULL * 1000)	/* ends at the next scheduler tick */
+#define GUARD_RCU_TICK_NS	(20ULL * 1000 * 1000)	/* timer period while more tasks wait for such a run */
 #define GUARD_MAX_CGROUPS	16384	/* cgroups inspected per tick */
 
 /*
@@ -140,6 +142,7 @@ struct cpu_ctx {
     u32 bg_local_nr;    // background tasks queued in the local DSQ by select_cpu()
     u64 bg_local_since; // since when the oldest of them waits (ns)
     u32 guard_no_head;  // time-sensitive tasks must not jump ahead of them (SCX_ENQ_HEAD)
+    u64 guard_rcu_tick; // last guard_tick that let a task leave its RCU section here
 
 #if DEBUG
     u64  first_move_ts;         // when we successfully moved that DSQ to local
@@ -2734,6 +2737,11 @@ static __always_inline void kthread_enqueue(struct task_struct *p,
  * (guard_touch()). The kick takes effect right after the switch: it empties the
  * slice and sets need_resched, so the task is switched out again at once.
  * stopping() charges it no time.
+ *
+ * Exception: a task that was preempted inside an RCU read-side section runs until
+ * the next tick, once it has starved for 1 s. No grace period ends before it leaves
+ * the section, and the kernel ejects the scheduler after an RCU stall of 21 s.
+ * One task per CPU at a time, because the next one would preempt it.
  */
 struct guard_timer_val {
     struct bpf_timer t;
@@ -2765,18 +2773,38 @@ static __always_inline u64 guard_thresh_jiffies(void)
     return (u64)starve_guard_ms * kernel_hz() / 1000;
 }
 
+/* the field exists only with CONFIG_PREEMPT_RCU; without it, a section cannot be preempted */
+struct task_struct___rcu {
+    int rcu_read_lock_nesting;
+} __attribute__((preserve_access_index));
+
+static __always_inline bool in_rcu_section(struct task_struct *p)
+{
+    struct task_struct___rcu *t = (void *)p;
+
+    return bpf_core_field_exists(t->rcu_read_lock_nesting) &&
+           BPF_CORE_READ(t, rcu_read_lock_nesting) > 0;
+}
+
 /* The kernel watchdog's own clock: jiffies since the task became runnable, reset whenever it is picked. */
 static __always_inline bool guard_is_starved(struct task_struct *p)
 {
     u64 waited = bpf_jiffies64() - (u64)p->scx.runnable_at;
 
-    return starve_guard_ms && (s64)waited >= (s64)guard_thresh_jiffies();
+    if (!starve_guard_ms)
+        return false;
+    return (s64)waited >= (s64)guard_thresh_jiffies() ||
+           ((s64)waited >= (s64)kernel_hz() && in_rcu_section(p));
 }
 
-static __always_inline void guard_touch(struct task_ctx *taskc, u32 cpu)
+static __always_inline void guard_touch(struct task_struct *p, struct task_ctx *taskc, u32 cpu)
 {
     taskc->starve_touch = 1;	/* stopping(): no vtime charge */
     stat_inc(STAT_STARVE_TOUCH);
+    if (in_rcu_section(p)) {
+        p->scx.slice = GUARD_RCU_SLICE_NS;
+        return;
+    }
     /*
      * The kick runs from irq_work right after the switch to the task and sets
      * need_resched. The task wakes up inside schedule() (or a preemption path),
@@ -3103,6 +3131,8 @@ static bool dispatch_partition(u32 cpu, struct cpu_ctx *cpuc)
 static u32 guard_budget;	/* touches left in this tick */
 static u32 guard_steps;		/* tasks inspected in the current DSQ */
 static u32 guard_ncgrp;		/* cgroups inspected in this tick */
+static u64 guard_tick = 1;
+static bool guard_more;		/* a task waits until another one has left its RCU section */
 
 /* Touch the starved tasks of one DSQ. */
 static __always_inline void guard_scan_dsq(u64 dsq_id)
@@ -3133,6 +3163,12 @@ static __always_inline void guard_scan_dsq(u64 dsq_id)
         dstc = find_cpu_ctx(cpu);
         if (!dstc)
             continue;
+        if (dstc->guard_rcu_tick == guard_tick) {
+            guard_more = true;
+            continue;
+        }
+        if (in_rcu_section(p))
+            dstc->guard_rcu_tick = guard_tick;
 
         /* before the move: the task may run on @cpu at once */
         taskc->starve_touch = 1;
@@ -3167,6 +3203,8 @@ static int starve_guard_timerfn(void *map, int *key, struct guard_timer_val *val
             cpuc->guard_no_head = 1;
     }
 
+    guard_tick++;
+    guard_more = false;
     guard_budget = GUARD_MAX_TOUCH;
     guard_ncgrp = 0;
     guard_scan_dsq(FALLBACK_DSQ);
@@ -3188,7 +3226,7 @@ static int starve_guard_timerfn(void *map, int *key, struct guard_timer_val *val
         bpf_cgroup_release(root);
     }
 
-    if (bpf_timer_start(&val->t, GUARD_TICK_NS, 0))
+    if (bpf_timer_start(&val->t, guard_more ? GUARD_RCU_TICK_NS : GUARD_TICK_NS, 0))
         scx_bpf_error("starve_guard_timerfn: bpf_timer_start() failed");
     return 0;
 }
@@ -3600,7 +3638,7 @@ void BPF_STRUCT_OPS(running, struct task_struct *p)
         /* or one from select_cpu(), if a time-sensitive task waits for this CPU by now */
         if (taskc->starve_touch || (guard_flagged && !sens_class) ||
             (was_local && !sens_class && cpuc && READ_ONCE(cpuc->sens_cnt)))
-            guard_touch(taskc, cpu);
+            guard_touch(p, taskc, cpu);
         
         if (counted_cpu(taskc) == nr_cpus)
         {
@@ -3795,7 +3833,7 @@ void BPF_STRUCT_OPS(stopping, struct task_struct *p, bool runnable)
 
     sens_class = taskc->sens_class;
 
-    /* starvation guard: a touch is not charged, the kick zeroed the slice */
+    /* starvation guard: a touch is not charged */
     bool touched = taskc->starve_touch;
     taskc->starve_touch = 0;
 
