@@ -1,10 +1,11 @@
-"""A background task that select_cpu() put into the local queue of an idle CPU, and a time-sensitive
-task that arrives there before it starts."""
+"""A background task or a kernel thread that select_cpu() put into the local queue of an idle CPU, and a
+time-sensitive task that arrives there before it starts."""
 
 import ctypes
 import os
 import subprocess
 import sys
+import tempfile
 import time
 
 import pytest
@@ -81,4 +82,50 @@ def test_bg_leaves_the_queue_of_a_busy_cpu(scheduler, layout, record_property):
     print("bg ran", ran, "ms; waited for the idle CPU", waits, "s")
     assert max(waits) < 0.5, waits
     assert max(ran) < 10, ran  # it is no reason to take the CPU from the time-sensitive task
+    scheduler.assert_healthy()
+
+
+# Syncs a file again and again, which wakes the journal thread
+SYNC = """import os, sys, time
+f = os.open(sys.argv[1], os.O_WRONLY | os.O_APPEND | os.O_CREAT)
+worst = []
+end = time.monotonic() + 8
+while time.monotonic() < end:
+    os.write(f, b"x" * 100)
+    t = time.monotonic(); os.fdatasync(f); worst.append(time.monotonic() - t)
+print(len(worst), *(round(w * 1000, 1) for w in sorted(worst)[-5:]))
+"""
+# Wakes up very often. If a journal thread is runnable then, it may be in the queue of this CPU: keep the CPU busy.
+OVERTAKE = """import os, sys, time
+stats = [os.open(f"/proc/{p}/stat", os.O_RDONLY) for p in sys.argv[1:]]
+runnable = lambda: any(b") R " in os.pread(f, 100, 0) for f in stats)
+while True:
+    time.sleep(.00002)
+    t = time.monotonic()
+    while runnable() and time.monotonic() < t + .4: pass
+"""
+
+
+@pytest.mark.quick
+def test_kthread_leaves_the_queue_of_a_busy_cpu(scheduler, layout, record_property):
+    """The same with the journal thread of ext4: a synced write of a time-sensitive task took up to 0.5 s."""
+    journals = subprocess.run(["pgrep", "^jbd2/"], stdout=subprocess.PIPE, text=True).stdout.split()
+    if not journals:
+        pytest.skip("no file system with a journal thread (ext4)")
+    last, tasks = nproc() - 1, Procs()
+    with tempfile.TemporaryDirectory(dir="/var/tmp") as tmp:
+        try:
+            for cpu in range(last):
+                tasks.start(layout.hw, ["taskset", "-c", str(cpu), *busy(120)])
+            tasks.start(layout.hw, ["taskset", "-c", "0", sys.executable, "-c", KTHREADS])
+            tasks.start(layout.hw, ["taskset", "-c", str(last), sys.executable, "-c", OVERTAKE, *journals])
+            (sync,) = tasks.start(layout.hw, ["taskset", "-c", "0", sys.executable, "-c", SYNC, f"{tmp}/data"],
+                                  stdout=subprocess.PIPE)
+            syncs, *worst = [float(w) for w in sync.communicate(timeout=60)[0].split()]
+        finally:
+            tasks.stop()
+    record_property("syncs", syncs)
+    record_property("worst_ms", worst)
+    print(syncs, "synced writes, longest", worst, "ms")
+    assert worst[-1] < 200, worst
     scheduler.assert_healthy()

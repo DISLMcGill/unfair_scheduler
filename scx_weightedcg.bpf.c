@@ -138,9 +138,9 @@ struct cpu_ctx {
     u64 sens_assigned_cnt; // stable time-sensitive task assignments targeting this CPU
     u32 released;       // a higher sched class has the CPU (cpu_release)
 
-    /* starvation guard: background tasks inserted into this CPU's local DSQ */
-    u32 bg_local_nr;    // background tasks queued in the local DSQ by select_cpu()
-    u64 bg_local_since; // since when the oldest of them waits (ns)
+    /* starvation guard, local_waiting_goes_first(): tasks inserted into this CPU's local DSQ */
+    u32 local_waiting_nr;    // tasks that wait in the local DSQ: background ones from select_cpu(), kernel threads
+    u64 local_waiting_since; // since when the oldest of them waits (ns)
     u32 guard_no_head;  // time-sensitive tasks must not jump ahead of them (SCX_ENQ_HEAD)
     u64 guard_rcu_tick; // last guard_tick that let a task leave its RCU section here
 
@@ -237,9 +237,9 @@ struct task_ctx {
 
     /* starvation guard */
     u8      starve_touch;   // moved by the guard: preempt as soon as it runs
-    u8      bg_local;       // queued in a local DSQ by select_cpu()
+    u8      local_waiting;  // counted in local_waiting_nr
     u32     starve_cpu;     // CPU whose pending background slot the guard took
-    u32     bg_local_cpu;   // CPU whose local DSQ holds the task
+    u32     local_waiting_cpu; // CPU whose local DSQ holds the task
 
 #if WEIGHTED_FALLBACK_DSQ
     /* Keep the fallback flags together before the aligned counters. */
@@ -2657,6 +2657,17 @@ static __always_inline bool reuse_worker_cpu(struct task_struct *p, u32 last,
 }
 #endif
 
+static __always_inline void local_waiting_inc(struct task_ctx *taskc, struct cpu_ctx *cpuc, u32 cpu);
+
+/* a time-sensitive task that wakes before the kernel thread runs goes ahead of it, but only once */
+static __always_inline void kthread_waits(struct task_ctx *taskc, s32 cpu)
+{
+    struct cpu_ctx *cpuc = find_cpu_ctx(cpu);
+
+    if (cpuc)
+        local_waiting_inc(taskc, cpuc, cpu);
+}
+
 /* kernel threads skip the time-sensitive CPU assignment and run on their own CPU's local DSQ */
 static __always_inline s32 kthread_select_cpu(struct task_struct *p,
                                               struct task_ctx *taskc,
@@ -2677,6 +2688,7 @@ static __always_inline s32 kthread_select_cpu(struct task_struct *p,
 
     if (is_idle) {
         stat_inc(STAT_ENQ_KTHREAD);
+        kthread_waits(taskc, cpu);
         scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, task_slice_ns, 0);
     }
     return cpu;
@@ -2709,6 +2721,7 @@ static __always_inline void kthread_enqueue(struct task_struct *p,
     if (enq_flags & SCX_ENQ_LAST)
         scx_bpf_kick_cpu(cpu, SCX_KICK_IDLE);
 
+    kthread_waits(taskc, cpu);
     scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, task_slice_ns, enq_flags);
 }
 
@@ -2814,35 +2827,36 @@ static __always_inline void guard_touch(struct task_struct *p, struct task_ctx *
     scx_bpf_kick_cpu(cpu, SCX_KICK_PREEMPT);
 }
 
-static __always_inline void bg_local_inc(struct task_ctx *taskc,
-                                         struct cpu_ctx *cpuc, u32 cpu)
+/* @taskc waits in the local DSQ of @cpu now: time-sensitive tasks must not overtake it again and again */
+static __always_inline void local_waiting_inc(struct task_ctx *taskc,
+                                              struct cpu_ctx *cpuc, u32 cpu)
 {
-    if (taskc->bg_local)
+    if (taskc->local_waiting)
         return;
-    taskc->bg_local = 1;
-    taskc->bg_local_cpu = cpu;
-    if (__sync_fetch_and_add(&cpuc->bg_local_nr, 1) == 0)
-        cpuc->bg_local_since = scx_bpf_now();
+    taskc->local_waiting = 1;
+    taskc->local_waiting_cpu = cpu;
+    if (__sync_fetch_and_add(&cpuc->local_waiting_nr, 1) == 0)
+        cpuc->local_waiting_since = scx_bpf_now();
 }
 
-/* left the local DSQ select_cpu() put it in; returns whether the guard flagged that CPU */
-static __always_inline bool bg_local_dec(struct task_ctx *taskc)
+/* it runs or has left that local DSQ; returns whether the guard flagged that CPU */
+static __always_inline bool local_waiting_dec(struct task_ctx *taskc)
 {
     struct cpu_ctx *lc;
     bool flagged;
 
-    if (!taskc->bg_local)
+    if (!taskc->local_waiting)
         return false;
-    taskc->bg_local = 0;
+    taskc->local_waiting = 0;
 
-    lc = find_cpu_ctx(taskc->bg_local_cpu);
+    lc = find_cpu_ctx(taskc->local_waiting_cpu);
     if (!lc)
         return false;
 
     flagged = lc->guard_no_head;
-    u32 old = __sync_fetch_and_sub(&lc->bg_local_nr, 1);
+    u32 old = __sync_fetch_and_sub(&lc->local_waiting_nr, 1);
     if (old == 0)
-        __sync_fetch_and_add(&lc->bg_local_nr, 1);
+        __sync_fetch_and_add(&lc->local_waiting_nr, 1);
     else if (old == 1)
         lc->guard_no_head = 0;
     return flagged;
@@ -2858,7 +2872,7 @@ static __always_inline void guard_forget(struct task_ctx *taskc)
         if (c)
             cnt_dec_pending(c, taskc->starve_cpu, 0, 0);
     }
-    bg_local_dec(taskc);
+    local_waiting_dec(taskc);
 }
 
 static __always_inline s32 guard_pick_cpu(struct task_struct *p)
@@ -3016,7 +3030,7 @@ s32 BPF_STRUCT_OPS(select_cpu, struct task_struct *p, s32 prev_cpu, u64 wake_fla
                 taskc->fallback_weighted = 0;
 #endif
 				scx_bpf_dsq_insert(p, SCX_DSQ_LOCAL, SCX_SLICE_DFL, 0);
-				bg_local_inc(taskc, cpuc, cpu);	/* starvation guard */
+				local_waiting_inc(taskc, cpuc, cpu);	/* starvation guard */
             }
 			else
 			{
@@ -3198,8 +3212,8 @@ static int starve_guard_timerfn(void *map, int *key, struct guard_timer_val *val
     bpf_for(i, 0, nr_cpus) {
         struct cpu_ctx *cpuc = find_cpu_ctx(i);
 
-        if (cpuc && cpuc->bg_local_nr &&
-            now - cpuc->bg_local_since >= guard_ns)
+        if (cpuc && cpuc->local_waiting_nr &&
+            now - cpuc->local_waiting_since >= guard_ns)
             cpuc->guard_no_head = 1;
     }
 
@@ -3231,13 +3245,13 @@ static int starve_guard_timerfn(void *map, int *key, struct guard_timer_val *val
     return 0;
 }
 
-/* A time-sensitive task was interrupted by a kernel thread: with a new slice each time, the background
- * tasks in the local DSQ would never run. Not inlined: enqueue() is close to the stack limit. */
-static __noinline bool local_bg_goes_first(u32 cpu, u64 enq_flags)
+/* A time-sensitive task was interrupted by a kernel thread: with a new slice each time, the background tasks and
+ * kernel threads that wait in the local DSQ would never run. Not inlined: enqueue() is close to the stack limit. */
+static __noinline bool local_waiting_goes_first(u32 cpu, u64 enq_flags)
 {
     struct cpu_ctx *cpuc = find_cpu_ctx(cpu);
 
-    return cpuc && cpuc->bg_local_nr && !(enq_flags & SCX_ENQ_WAKEUP) && cpu == bpf_get_smp_processor_id();
+    return cpuc && cpuc->local_waiting_nr && !(enq_flags & SCX_ENQ_WAKEUP) && cpu == bpf_get_smp_processor_id();
 }
 
 void BPF_STRUCT_OPS(enqueue, struct task_struct *p, u64 enq_flags)
@@ -3356,7 +3370,7 @@ void BPF_STRUCT_OPS(enqueue, struct task_struct *p, u64 enq_flags)
         /* starvation guard: queue behind starved local background tasks */
         if (tgtc && tgtc->guard_no_head)
             sens_flags &= ~SCX_ENQ_HEAD;
-        if (local_bg_goes_first(tgt, enq_flags))
+        if (local_waiting_goes_first(tgt, enq_flags))
             sens_flags &= ~(SCX_ENQ_HEAD | SCX_ENQ_PREEMPT);
         
 #if WEIGHTED_FALLBACK_DSQ
@@ -3634,7 +3648,7 @@ void BPF_STRUCT_OPS(running, struct task_struct *p)
 #endif
 
         /* starvation guard: touch a task the timer moved, or a background task leaving a flagged CPU */
-        bool was_local = taskc->bg_local, guard_flagged = bg_local_dec(taskc);
+        bool was_local = taskc->local_waiting, guard_flagged = local_waiting_dec(taskc);
         /* or one from select_cpu(), if a time-sensitive task waits for this CPU by now */
         if (taskc->starve_touch || (guard_flagged && !sens_class) ||
             (was_local && !sens_class && cpuc && READ_ONCE(cpuc->sens_cnt)))
@@ -4584,9 +4598,9 @@ s32 BPF_STRUCT_OPS(init_task, struct task_struct *p,
     taskc->sens_cpu           = nr_cpus;
     taskc->cgmove_hold      = 0;
     taskc->starve_touch     = 0;
-    taskc->bg_local         = 0;
+    taskc->local_waiting    = 0;
     taskc->starve_cpu       = nr_cpus;
-    taskc->bg_local_cpu     = nr_cpus;
+    taskc->local_waiting_cpu = nr_cpus;
 #if LOCK_HINTING
     taskc->pi_boosted_cpu   = nr_cpus;
     taskc->pi_waiter_cnt    = 0;
