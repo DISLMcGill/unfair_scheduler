@@ -24,7 +24,7 @@ fi
 # pytest with each build.
 if [ -n "${UFS_ALL_BUILDS:-}" ]; then
   failed=
-  for b in $(awk '/^#ifndef/ {n=$2} /^#define/ && $2 == n && $3 ~ /^[01]$/ {print n "=" 1-$3}' scx_weightedcg.h); do
+  for b in $(awk '/^#ifndef/ {n=$2} /^#define/ && $2 == n && $3 ~ /^[01]$/ {print n "=" 1-$3}' scx_ufs.h); do
     echo "=== build with $b"
     make clean && make build loader KERNEL_SRC_DIR="$SRC" EXTRA_CFLAGS="${EXTRA_CFLAGS:-} -D$b" &&
       python3 -m pytest "$@" || failed+=" $b"
@@ -41,7 +41,7 @@ if [ -n "${UFS_VERISTAT:-}" ]; then
   out=${UFS_ARTIFACTS:-results}
   mkdir -p "$out"
   if command -v veristat >/dev/null; then
-    veristat scx_weightedcg.bpf.o | tee "$out/veristat.txt" || echo "veristat failed" >&2
+    veristat scx_ufs.bpf.o | tee "$out/veristat.txt" || echo "veristat failed" >&2
   else
     echo "UFS_VERISTAT set, but veristat is not installed" >&2
   fi

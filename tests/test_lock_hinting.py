@@ -15,7 +15,7 @@ POSTGRES_RB_PATH = "/sys/fs/bpf/postgres_rb"
 
 
 class WaitEvent(ctypes.Structure):
-    """struct pg_wait_event in scx_weightedcg.bpf.c"""
+    """struct pg_wait_event in scx_ufs.bpf.c"""
     _fields_ = [("lock", ctypes.c_uint64), ("pid", ctypes.c_int32), ("owner_pid", ctypes.c_int32),
                 ("event_info", ctypes.c_uint32), ("is_start", ctypes.c_uint8),
                 ("is_acquire_event", ctypes.c_uint8), ("type", ctypes.c_uint8), ("pad", ctypes.c_uint8)]

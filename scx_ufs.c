@@ -10,8 +10,8 @@
 #include <numa.h>
 #include <bpf/bpf.h>
 #include <scx/common.h>
-#include "scx_weightedcg.h"
-#include "scx_weightedcg.bpf.skel.h"
+#include "scx_ufs.h"
+#include "scx_ufs.bpf.skel.h"
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
@@ -56,7 +56,7 @@ static void sigint_handler(int dummy)
 }
 
 /* Parse the list of -r into the program's constants. */
-static int set_names(struct scx_weightedcg_bpf *skel, const char *list)
+static int set_names(struct scx_ufs_bpf *skel, const char *list)
 {
 	unsigned int n = 0;
 
@@ -157,7 +157,7 @@ static inline double avg_ms(uint64_t sum, uint64_t cnt) { return cnt ? ( (double
 
 static inline double ns_to_ms(uint64_t ns) { return ns ? ( (double)ns / 1e6 ) : 0; }
 
-static void init_cpu_numa_nodes(struct scx_weightedcg_bpf *skel)
+static void init_cpu_numa_nodes(struct scx_ufs_bpf *skel)
 {
 	int cpu;
 
@@ -173,7 +173,7 @@ static void init_cpu_numa_nodes(struct scx_weightedcg_bpf *skel)
 		skel->rodata->cpu_numa_node[cpu] = numa_node_of_cpu(cpu);
 }
 
-static void read_cgrp_stats(struct scx_weightedcg_bpf *skel) 
+static void read_cgrp_stats(struct scx_ufs_bpf *skel) 
 {
 	int fd = bpf_map__fd(skel->maps.cgrp_stats);
 	struct cgrp_stats val;
@@ -272,7 +272,7 @@ static float read_cpu_util(__u64 *last_sum, __u64 *last_idle)
 	return delta_sum ? (float)(delta_sum - delta_idle) / delta_sum : 0.0;
 }
 
-static void read_stats(struct scx_weightedcg_bpf *skel, __u64 *stats)
+static void read_stats(struct scx_ufs_bpf *skel, __u64 *stats)
 {
 	__u64 cnts[STAT_NR][skel->rodata->nr_cpus];
 	__u32 idx;
@@ -299,7 +299,7 @@ static void read_stats(struct scx_weightedcg_bpf *skel, __u64 *stats)
  * the scheduler is attached: a second loader, which the kernel refuses while
  * a scheduler runs, must not take the pin away from the running scheduler.
  */
-static int pin_postgres_rb(struct scx_weightedcg_bpf *skel)
+static int pin_postgres_rb(struct scx_ufs_bpf *skel)
 {
 	const char *path = POSTGRES_RB_PATH;
 	int err;
@@ -343,7 +343,7 @@ static __u32 map_id(int fd)
  * Remove the pin if it is still our map. The pin of another loader stays:
  * the pin always belongs to the scheduler that runs.
  */
-static void unpin_postgres_rb(struct scx_weightedcg_bpf *skel)
+static void unpin_postgres_rb(struct scx_ufs_bpf *skel)
 {
 	__u32 id = map_id(bpf_map__fd(skel->maps.postgres_rb));
 	int fd = bpf_obj_get(POSTGRES_RB_PATH);
@@ -359,7 +359,7 @@ static void unpin_postgres_rb(struct scx_weightedcg_bpf *skel)
 
 int main(int argc, char **argv)
 {
-	struct scx_weightedcg_bpf *skel;
+	struct scx_ufs_bpf *skel;
 	struct bpf_link *link;
 	struct timespec intv_ts = { .tv_sec = 2, .tv_nsec = 0 };
 	bool dump_cgrps = false;
@@ -402,7 +402,7 @@ int main(int argc, char **argv)
 	signal(SIGINT, sigint_handler);
 	signal(SIGTERM, sigint_handler);
 restart:
-	skel = SCX_OPS_OPEN(weightedcg_ops, scx_weightedcg_bpf);
+	skel = SCX_OPS_OPEN(ufs_ops, scx_ufs_bpf);
 
 	skel->rodata->nr_cpus = libbpf_num_possible_cpus();
 	assert(skel->rodata->nr_cpus > 0);
@@ -412,7 +412,7 @@ restart:
 	if (set_names(skel, sens_names))
 		return 1;
 	init_cpu_numa_nodes(skel);
-	skel->struct_ops.weightedcg_ops->flags |=
+	skel->struct_ops.ufs_ops->flags |=
 		__COMPAT_ENUM_OR_ZERO("scx_ops_flags", "SCX_OPS_BUILTIN_IDLE_PER_NODE");
 
 	skel->rodata->cgrp_slice_ns = __COMPAT_ENUM_OR_ZERO("scx_public_consts", "SCX_SLICE_DFL");
@@ -424,8 +424,8 @@ restart:
 	       (double)intv_ts.tv_sec + (double)intv_ts.tv_nsec / 1000000000.0,
 	       dump_cgrps, starve_guard_ms);
 
-	SCX_OPS_LOAD(skel, weightedcg_ops, scx_weightedcg_bpf, uei);
-	link = SCX_OPS_ATTACH(skel, weightedcg_ops, scx_weightedcg_bpf);
+	SCX_OPS_LOAD(skel, ufs_ops, scx_ufs_bpf, uei);
+	link = SCX_OPS_ATTACH(skel, ufs_ops, scx_ufs_bpf);
 	skel->bss->attached = true;
 #if LOCK_HINTING
 	if (pin_postgres_rb(skel)) {
@@ -517,7 +517,7 @@ restart:
 #endif
 	bpf_link__destroy(link);
 	ecode = UEI_REPORT(skel, uei);
-	scx_weightedcg_bpf__destroy(skel);
+	scx_ufs_bpf__destroy(skel);
 
 	if (UEI_ECODE_RESTART(ecode))
 		goto restart;

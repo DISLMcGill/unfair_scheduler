@@ -149,7 +149,7 @@ class WorkloadTests(unittest.TestCase):
     def test_restart_invalidates_run(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(runner, "SCX", Path(tmp)):
             (Path(tmp) / "root").mkdir()
-            for name, value in (("state", "enabled"), ("root/ops", "weightedcg"), ("enable_seq", "1")):
+            for name, value in (("state", "enabled"), ("root/ops", "ufs"), ("enable_seq", "1")):
                 (Path(tmp) / name).write_text(value)
             proc = argparse.Namespace(poll=lambda: None)
             runner.verify_scheduler(proc, "1")
@@ -339,7 +339,7 @@ class BaselineTests(unittest.TestCase):
         git("init", "-q", "-b", "experiment/test")
         for name in runner.SOURCES:
             (repo / name).write_text("original\n")
-        (repo / "Makefile").write_text("build:\n\t@true\nloader:\n\tcp scx_weightedcg.c scx_weightedcg\n")
+        (repo / "Makefile").write_text("build:\n\t@true\nloader:\n\tcp scx_ufs.c scx_ufs\n")
         git("add", "--", *runner.SOURCES)
         git("-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", "test")
         commit = git("rev-parse", "HEAD")
@@ -347,14 +347,14 @@ class BaselineTests(unittest.TestCase):
         def trial(folder, cfg, token, build_dir):
             folder.mkdir()
             (folder / "client.log").write_text(HISTOGRAMS)
-            self.assertEqual((build_dir / "scx_weightedcg").read_text(),
-                             (repo / "scx_weightedcg.c").read_text())
+            self.assertEqual((build_dir / "scx_ufs").read_text(),
+                             (repo / "scx_ufs.c").read_text())
             return dict(tpcc_req_s=1, p99_ms=2, udf_runs=3)
 
         with patch.object(runner, "REPO", repo), patch.object(runner, "trial", side_effect=trial):
             for dirty in (False, True):
                 if dirty:
-                    (repo / "scx_weightedcg.c").write_text("modified\n")
+                    (repo / "scx_ufs.c").write_text("modified\n")
                 identifier = results.experiment(workload(), 1, "test")
                 record = results.record(identifier)
                 self.assertEqual(record["branch"], "experiment/test")
@@ -377,6 +377,29 @@ class BaselineTests(unittest.TestCase):
                 results.promote(bad, "no")
         with self.assertRaises(ValueError):
             results.compare("base", "other")
+
+    def test_build_of_a_commit_before_the_rename(self):
+        repo = results.ROOT / "checkout"
+        repo.mkdir()
+
+        def git(*args):
+            return subprocess.check_output(["git", *args], cwd=repo, text=True).strip()
+
+        git("init", "-q")
+        for name in runner.OLD_SOURCES:
+            (repo / name).write_text("old\n")
+        (repo / "Makefile").write_text(
+            "build:\n\t@true\nloader:\n\tcp scx_weightedcg.c scx_weightedcg\n")
+        git("add", "--", *runner.OLD_SOURCES)
+        git("-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", "old")
+        commit = git("rev-parse", "HEAD")
+        for old, new in zip(runner.OLD_SOURCES[:3], runner.SOURCES):
+            git("mv", old, new)
+        build_dir = results.ROOT / "build"
+        build_dir.mkdir()
+        with patch.object(runner, "REPO", repo):
+            runner.build(results.ROOT, build_dir, commit, snapshot=True)
+        self.assertEqual((build_dir / "scx_ufs").read_text(), "old\n")
 
     def test_invalid_trial_is_archived_without_promotion(self):
         with patch.object(runner, "build", return_value="abc"), \

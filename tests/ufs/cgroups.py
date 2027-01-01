@@ -1,7 +1,7 @@
 """cgroup v2 helpers.
 
 The scheduler treats a task as time-sensitive if its cgroup or one above it
-is named "hw" or "hw_*" (SENS_NAMES_DEFAULT, scx_weightedcg.h). All test cgroups
+is named "hw" or "hw_*" (SENS_NAMES_DEFAULT, scx_ufs.h). All test cgroups
 live below CG_PARENT, which must not have such a name:
 
     ufstest/hw   time-sensitive: the test driver (pytest) and time-sensitive workloads

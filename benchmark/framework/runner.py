@@ -20,7 +20,10 @@ REPO = BENCHMARK_DIR.parent
 SCX = Path("/sys/kernel/sched_ext")
 CG = Path("/sys/fs/cgroup/parent")
 GROUPS = ("hw", "lw")
-SOURCES = ("scx_weightedcg.bpf.c", "scx_weightedcg.c", "scx_weightedcg.h", "Makefile")
+SOURCES = ("scx_ufs.bpf.c", "scx_ufs.c", "scx_ufs.h", "Makefile")
+# The names in commits before the rename to scx_ufs
+OLD_SOURCES = ("scx_weightedcg.bpf.c", "scx_weightedcg.c", "scx_weightedcg.h", "Makefile")
+OPS_NAMES = ("ufs", "weightedcg")
 
 
 def read(path):
@@ -109,9 +112,13 @@ def kernel_dir():
 def build(folder, source, commit, *, snapshot=False):
     """Build in a private directory. Git and an optional patch identify the inputs."""
     if snapshot:
-        for file in SOURCES:
+        files = sp.check_output(["git", "ls-tree", "--name-only", commit], cwd=REPO, text=True)
+        old = SOURCES[0] not in files.split()
+        for file in OLD_SOURCES if old else SOURCES:
             (source / file).write_bytes(sp.check_output(
                 ["git", "show", f"{commit}:{file}"], cwd=REPO))
+        if old:
+            (source / "scx_ufs").symlink_to("scx_weightedcg")
     else:
         diff_cmd = ["git", "diff", "--binary", "--no-ext-diff", commit, "--", *SOURCES]
         diff = sp.check_output(diff_cmd, cwd=REPO)
@@ -128,14 +135,14 @@ def build(folder, source, commit, *, snapshot=False):
         for target in ("build", "loader"):
             sp.run(["make", "-j1", target], cwd=source, stdout=log, stderr=sp.STDOUT,
                    check=True, timeout=120)
-    return hashlib.sha256((source / "scx_weightedcg").read_bytes()).hexdigest()
+    return hashlib.sha256((source / "scx_ufs").read_bytes()).hexdigest()
 
 
 # Keep the loader under a parent with permission to stop it. An EOF, including
 # runner death, or a hard deadline takes the same graceful detach path.
 SUPERVISOR = """
 import select, subprocess, sys, time
-proc = subprocess.Popen(['./scx_weightedcg'], stdin=subprocess.DEVNULL)
+proc = subprocess.Popen(['./scx_ufs'], stdin=subprocess.DEVNULL)
 deadline = time.monotonic() + int(sys.argv[1])
 try:
     while not select.select([sys.stdin], [], [], 0.1)[0]:
@@ -160,7 +167,7 @@ def verify_scheduler(proc, seq):
                 "sched_ext was enabled during a native scheduler trial")
         return
     require(proc.poll() is None and read(SCX / "state") == "enabled"
-            and read(SCX / "root/ops") == "weightedcg" and read(SCX / "enable_seq") == seq,
+            and read(SCX / "root/ops") in OPS_NAMES and read(SCX / "enable_seq") == seq,
             "UFS exited, restarted, or was replaced")
 
 

@@ -6,8 +6,8 @@ For more details, see our paper [Unfair by design: eBPF-based scheduling of mixe
 
 ## Code Structure
 
-- `scx_weightedcg.c`: C loader used to load and run the BPF scheduler.
-- `scx_weightedcg.bpf.c`: BPF scheduler implementation.
+- `scx_ufs.c`: C loader used to load and run the BPF scheduler.
+- `scx_ufs.bpf.c`: BPF scheduler implementation.
 
 ## Dependencies
 

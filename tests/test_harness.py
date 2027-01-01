@@ -48,14 +48,14 @@ def test_parse_loader_blocks():
 
 def test_loader_prints_the_parsed_lines():
     """Every counter line the tests read is printed by the loader in this form."""
-    src = (REPO / "scx_weightedcg.c").read_text()
+    src = (REPO / "scx_ufs.c").read_text()
     for fmt in ('"SENS     direct:%6llu\\n"', '"BAD      remove:%6llu\\n"',
                 '"STARVE   guard:%6llu  touch:%6llu\\n"'):
         assert fmt in src, f"loader format changed: {fmt}"
 
 
 def test_stat_indices_match_header():
-    idx = stat_indices(REPO / "scx_weightedcg.h")
+    idx = stat_indices(REPO / "scx_ufs.h")
     assert idx["STAT_ACT"] == 0
     assert "STAT_NR" not in idx
     for name in ("STAT_BAD_REMOVAL", "STAT_DIRECT_SENS", "STAT_STARVE_GUARD", "STAT_STARVE_TOUCH"):
@@ -75,9 +75,9 @@ def test_percpu_dump_formats():
 
 
 def test_ejection_regex():
-    m = EJECT_RE.search('[ 12.3] sched_ext: BPF scheduler "weightedcg" disabled (runnable task stall)')
-    assert m and m["ops"] == "weightedcg" and m["why"] == "runnable task stall"
-    assert not EJECT_RE.search("sched_ext: weightedcg: watchdog failed to check in for 30.004s")
+    m = EJECT_RE.search('[ 12.3] sched_ext: BPF scheduler "ufs" disabled (runnable task stall)')
+    assert m and m["ops"] == "ufs" and m["why"] == "runnable task stall"
+    assert not EJECT_RE.search("sched_ext: ufs: watchdog failed to check in for 30.004s")
 
 
 def test_sens_naming_rule():
@@ -89,7 +89,7 @@ def test_sens_naming_rule():
 
 def test_sens_name_matches_scheduler():
     """is_sens_name() implements the scheduler's default list."""
-    header = (REPO / "scx_weightedcg.h").read_text()
+    header = (REPO / "scx_ufs.h").read_text()
     names = ",".join(f"{name},{name}_*" for name in SENS_NAMES)
     assert f'#define SENS_NAMES_DEFAULT "{names},-user.slice"' in header
 
@@ -347,14 +347,14 @@ def test_find_map_falls_back_to_the_newest_and_fails_without_one(monkeypatch):
 
 
 def test_stats_read_and_delta(monkeypatch):
-    idx = stat_indices(REPO / "scx_weightedcg.h")
+    idx = stat_indices(REPO / "scx_ufs.h")
     direct = idx["STAT_DIRECT_SENS"]
     fake = FakeBpftool(
         progs=[{"type": "struct_ops", "name": "dispatch", "map_ids": [5]}],
         maps=[{"id": 5, "name": "stats"}],
         dumps={("id", "5"): [{"key": direct, "values": [{"cpu": 0, "value": 2}, {"cpu": 1, "value": 1}]}]})
     monkeypatch.setattr(stats, "_bpftool", fake)
-    r = stats.Stats(REPO / "scx_weightedcg.h").read()
+    r = stats.Stats(REPO / "scx_ufs.h").read()
     assert r["STAT_DIRECT_SENS"] == 3 and r["STAT_ACT"] == 0
     assert set(r) == set(idx)
     assert stats.Stats.delta({"a": 1, "b": 5}, {"a": 4, "b": 5}) == {"a": 3, "b": 0}

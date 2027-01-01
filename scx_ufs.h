@@ -1,5 +1,5 @@
-#ifndef __SCX_WEIGHTEDCG_H
-#define __SCX_WEIGHTEDCG_H
+#ifndef __SCX_UFS_H
+#define __SCX_UFS_H
 
 /*
  * Opt-in PostgreSQL lock hints. We keep this disabled by default so builds

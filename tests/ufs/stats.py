@@ -23,8 +23,8 @@ OPS_PROGS = {"select_cpu", "enqueue", "dispatch", "running", "stopping", "runnab
 
 
 def stat_indices(header: Path = None) -> dict:
-    """{"STAT_ACT": 0, ...} from enum stat_idx in scx_weightedcg.h."""
-    text = Path(header or REPO / "scx_weightedcg.h").read_text()
+    """{"STAT_ACT": 0, ...} from enum stat_idx in scx_ufs.h."""
+    text = Path(header or REPO / "scx_ufs.h").read_text()
     body = re.search(r"enum stat_idx \{(.*?)\};", text, re.S).group(1)
     body = re.sub(r"/\*.*?\*/|//[^\n]*", "", body, flags=re.S)
     names = re.findall(r"\b(STAT_[A-Z0-9_]+)\b", body)

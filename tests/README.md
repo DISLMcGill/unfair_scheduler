@@ -1,6 +1,6 @@
 # UFS test suite
 
-pytest tests for `scx_weightedcg`: load, unload and restart under load, a stress-ng mix, the loader's options and lifecycle, regressions of fixed bugs (cgroup churn, time-sensitive saturation beyond the kernel's 30 s watchdog and the starvation guard, the loader's statistics under time-sensitive saturation, mixed CPU masks in one time-sensitive cgroup), and unit tests of the harness itself.
+pytest tests for `scx_ufs`: load, unload and restart under load, a stress-ng mix, the loader's options and lifecycle, regressions of fixed bugs (cgroup churn, time-sensitive saturation beyond the kernel's 30 s watchdog and the starvation guard, the loader's statistics under time-sensitive saturation, mixed CPU masks in one time-sensitive cgroup), and unit tests of the harness itself.
 
 ## Running
 

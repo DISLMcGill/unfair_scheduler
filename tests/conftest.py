@@ -106,5 +106,5 @@ def scheduler(request, system, artifacts):
 def stats(scheduler):
     if shutil.which(BPFTOOL) is None:
         skip(f"{BPFTOOL} not found (set BPFTOOL)")
-    return Stats(scheduler.repo / "scx_weightedcg.h")
+    return Stats(scheduler.repo / "scx_ufs.h")
 

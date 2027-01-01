@@ -1,5 +1,5 @@
 #include <scx/common.bpf.h>
-#include "scx_weightedcg.h"
+#include "scx_ufs.h"
 
 /*
 * Maximum amount of retries to find a valid cgroup.
@@ -4991,7 +4991,7 @@ void BPF_STRUCT_OPS(exit_task, struct task_struct *p, struct scx_exit_task_args 
     #endif
 }
 
-SCX_OPS_DEFINE(weightedcg_ops,
+SCX_OPS_DEFINE(ufs_ops,
         .select_cpu		    = (void *)select_cpu,
         .enqueue			= (void *)enqueue,
         .dispatch		    = (void *)dispatch,
@@ -5012,4 +5012,4 @@ SCX_OPS_DEFINE(weightedcg_ops,
         .exit			    = (void *)ufs_exit,
         .flags			    = SCX_OPS_ENQ_LAST,
         .timeout_ms		    = 0,
-        .name			    = "weightedcg");
+        .name			    = "ufs");

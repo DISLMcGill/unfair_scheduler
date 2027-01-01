@@ -13,10 +13,10 @@ from pathlib import Path
 from . import REPO
 
 SCX_SYSFS = Path("/sys/kernel/sched_ext")
-OPS_NAME = "weightedcg"
-LOADER = "scx_weightedcg"
+OPS_NAME = "ufs"
+LOADER = "scx_ufs"
 
-# 'sched_ext: BPF scheduler "weightedcg" disabled (runnable task stall)'
+# 'sched_ext: BPF scheduler "ufs" disabled (runnable task stall)'
 EJECT_RE = re.compile(r'sched_ext: BPF scheduler "(?P<ops>[^"]+)" disabled \((?P<why>[^)]*)\)')
 
 
@@ -108,7 +108,7 @@ def parse_blocks(text: str):
 
     "WQ         hint:     3  reuse:     1" becomes
     {"WQ": {"hint": 3, "reuse": 1}}. LOCK HINT is cumulative, the other
-    lines are per interval (see scx_weightedcg.c).
+    lines are per interval (see scx_ufs.c).
     """
     blocks, cur = [], None
     for line in text.splitlines():
@@ -129,7 +129,7 @@ def parse_blocks(text: str):
 
 
 class Scheduler:
-    """Runs the loader (scx_weightedcg) as a child of the test driver.
+    """Runs the loader (scx_ufs) as a child of the test driver.
 
     The loader is time-sensitive wherever it runs, so it keeps printing statistics
     under time-sensitive saturation.

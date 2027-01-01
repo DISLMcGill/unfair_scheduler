@@ -1,5 +1,7 @@
 # See https://github.com/sched-ext/scx/wiki
-LOADER_NAME := scx_weightedcg
+LOADER_NAME := scx_ufs
+# The name before the rename: a build removes what is left of it
+OLD_NAME := scx_weightedcg
 SCHED_NAME := $(LOADER_NAME).bpf
 # local headers, vmlinux.h included; the skeleton is generated
 HEADERS = $(filter-out $(SCHED_NAME).skel.h,$(wildcard *.h))
@@ -74,6 +76,7 @@ $(LOADER_NAME): $(LOADER_NAME).c $(SCHED_NAME).skel.h $(HEADERS)
 	  -I /usr/include/bpf \
 	  -I $(KERNEL_SRC_DIR)/tools/sched_ext/include \
 	  $(LOADER_NAME).c -o $(LOADER_NAME) $(LIBBPF_LIBS) $(NUMA_LIBS)
+	rm -f $(OLD_NAME) $(OLD_NAME).bpf.o $(OLD_NAME).bpf.skel.h
 
 # Start your scheduler via the loader (keeps the process alive)
 start_loader: loader stop

@@ -1,4 +1,4 @@
-"""Helper library for the UFS (scx_weightedcg) test suite.
+"""Helper library for the UFS (scx_ufs) test suite.
 
 The modules wrap what the old tests/*.sh scripts did by hand: cgroups, the
 loader, the BPF statistics, workloads, measurements and PostgreSQL sessions.
