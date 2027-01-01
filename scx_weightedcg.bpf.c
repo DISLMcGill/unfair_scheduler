@@ -1192,6 +1192,31 @@ static __always_inline bool cpu_released(u32 cpu)
     policy = curr->policy;
     return policy == SCHED_FIFO || policy == SCHED_RR || policy == SCHED_DEADLINE;
 }
+extern struct rq runqueues __ksym;
+
+/*
+ * The reserve: a real-time task that never leaves a CPU would starve all
+ * sched_ext tasks there. So the kernel takes the CPU away from it for 50 ms per
+ * second and asks dispatch() for a sched_ext task. The kernel calls this the
+ * deadline server (ext_server), see "dl_server && dl_defer" in
+ * https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/kernel/sched/deadline.c?h=v7.3.4#n1593
+ *
+ * If nothing else can run, @prev normally keeps the CPU by its SCX_ENQ_LAST
+ * enqueue, and dispatch() returns without a task. In the reserve, the kernel then
+ * switches the reserve off (dl_server_stop()). It switches it on again only when
+ * a task arrives on a CPU without sched_ext tasks. But @prev still waits here and
+ * cannot run, so it would starve until the real-time task sleeps or ends. So give
+ * @prev a new slice instead: the kernel lets it run on, and the reserve stays on.
+ */
+static __always_inline void prev_keeps_cpu(struct task_struct *prev)
+{
+    const struct rq *rq = bpf_this_cpu_ptr(&runqueues);
+
+    /* real-time tasks go first: if one is runnable and dispatch() is called anyway, this is the reserve */
+    if (prev && (prev->scx.flags & SCX_TASK_QUEUED) && READ_ONCE(rq->rt.rt_nr_running))
+        prev->scx.slice = task_slice_ns;
+}
+
 
 static struct cgrp_ctx *find_cgrp_ctx(struct cgroup *cgrp)
 {
@@ -2508,8 +2533,8 @@ static __always_inline bool sens_prev_keeps_cpu(struct task_struct *prev, u32 cp
 }
 
 /*
- * Run the queued time-sensitive task with the lowest vtime. If @prev keeps the
- * CPU, dispatch nothing: its SCX_ENQ_LAST enqueue puts it back.
+ * Run the queued time-sensitive task with the lowest vtime, or none if @prev
+ * keeps the CPU.
  */
 static __always_inline bool sens_dispatch(u32 cpu, struct task_struct *prev)
 {
@@ -2527,8 +2552,10 @@ static __always_inline bool sens_dispatch(u32 cpu, struct task_struct *prev)
     if (!found)
         return false;
 
-    if (sens_prev_keeps_cpu(prev, cpu, head_v))
+    if (sens_prev_keeps_cpu(prev, cpu, head_v)) {
+        prev_keeps_cpu(prev);
         return true;
+    }
     return ufs_dsq_move_to_local(dsq);
 }
 
@@ -4410,6 +4437,7 @@ void BPF_STRUCT_OPS(dispatch, s32 cpu, struct task_struct *prev)
         stat_inc(STAT_CNS_GONE);
 
         log("\tdispatch: CANCELLED on CPU %d as it is running time-sensitive (last background %llu at %llu)", 0, cpu, cpuc->cur_bg_cgid, cpuc->cur_bg_at);
+        prev_keeps_cpu(prev);
         return;
     }
 
@@ -4555,6 +4583,7 @@ pick_next_cgroup:
     else
     {
         stat_inc(STAT_CNS_EMPTY);
+        prev_keeps_cpu(prev);
         return;
     }
 

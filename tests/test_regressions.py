@@ -14,7 +14,7 @@ import pytest
 
 from ufs import limits, skip
 from ufs.load import BUSY, Procs, affinity_hopper, busy, busy_loops, nproc, require, stress_ng
-from ufs.measure import SchedStat, Window, delta, last_cpu, snapshot
+from ufs.measure import SchedStat, Window, cpu_over, delta, last_cpu, snapshot
 
 
 @pytest.mark.quick
@@ -520,3 +520,24 @@ def test_changes_of_running_sens_tasks(scheduler, layout, record_property):
     share = bg / w.elapsed
     record_property("bg_cpus", round(share, 3))
     assert share < 0.05, f"background got {share:.2f} CPUs next to one time-sensitive loop per CPU"
+
+
+@pytest.mark.quick
+@pytest.mark.skipif(not os.path.exists("/sys/kernel/debug/sched/ext_server"), reason="this kernel has no ext_server")
+@pytest.mark.parametrize("tier", [pytest.param("hw", id="time-sensitive"), pytest.param("bg", id="background")])
+def test_pinned_task_next_to_fifo_hog(scheduler, layout, tier, record_property):
+    """A busy loop that may only run on a CPU with an endless SCHED_FIFO task: it gets what the
+    kernel reserves for sched_ext tasks there, 50 ms per second."""
+    hog, cpu = Procs(), str(nproc() - 1)
+    with busy_loops(getattr(layout, tier), 1, ["taskset", "-c", cpu, *BUSY]) as loop:
+        (pid,) = loop.pids
+        time.sleep(1)
+        try:
+            hog.start(layout.hw, ["chrt", "-f", "50", "taskset", "-c", cpu, *busy(7)])
+            time.sleep(0.5)
+            used, _ = cpu_over([pid], 5)
+        finally:
+            hog.stop()
+        scheduler.assert_healthy()
+    record_property("loop_cpu_ms", round(used[pid] * 1000))
+    assert used[pid] >= 0.1, f"the loop got {used[pid] * 1000:.0f} ms of CPU in 5 s next to a SCHED_FIFO task"
