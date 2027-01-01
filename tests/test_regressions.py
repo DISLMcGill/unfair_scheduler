@@ -541,3 +541,33 @@ def test_pinned_task_next_to_fifo_hog(scheduler, layout, tier, record_property):
         scheduler.assert_healthy()
     record_property("loop_cpu_ms", round(used[pid] * 1000))
     assert used[pid] >= 0.1, f"the loop got {used[pid] * 1000:.0f} ms of CPU in 5 s next to a SCHED_FIFO task"
+
+
+# sleeps and wakes as often as it can
+FIFO_WAKES = """
+import sys, time
+end = time.monotonic() + float(sys.argv[1])
+n = 0
+while time.monotonic() < end:
+    time.sleep(0.0001)
+    n += 1
+print(n)
+"""
+
+
+@pytest.mark.quick
+def test_many_short_fifo_runs(scheduler, layout, record_property):
+    """A SCHED_FIFO task runs thousands of times per second on a CPU where many time-sensitive
+    loops wait for their turn, like a busy interrupt thread. The kernel removes a scheduler that
+    places a task again 256 times before it runs."""
+    fifo, cpu = Procs(), str(nproc() - 1)
+    with busy_loops(layout.hw, 16, ["taskset", "-c", cpu, *BUSY]):
+        time.sleep(1)
+        try:
+            p = fifo.start(layout.hw, ["chrt", "-f", "50", "taskset", "-c", cpu, "python3", "-c", FIFO_WAKES, "8"], 1,
+                           stdout=subprocess.PIPE, text=True)[0]
+            runs = int(p.communicate(timeout=30)[0])
+        finally:
+            fifo.stop()
+        scheduler.assert_healthy()
+    record_property("fifo_runs_per_s", runs // 8)

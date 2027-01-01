@@ -137,6 +137,7 @@ struct cpu_ctx {
     u32 sens_claim_pid; // 0 = free, else pid that reserved this cpu for time-sensitive
     u64 sens_assigned_cnt; // stable time-sensitive task assignments targeting this CPU
     u32 released;       // a higher sched class has the CPU (cpu_release)
+    u64 reenq_at;       // when cpu_release() last placed the tasks that wait here again
 
     /* starvation guard, local_waiting_goes_first(): tasks inserted into this CPU's local DSQ */
     u32 local_waiting_nr;    // tasks that wait in the local DSQ: background ones from select_cpu(), kernel threads
@@ -4891,7 +4892,13 @@ s32 BPF_STRUCT_OPS_SLEEPABLE(init)
     return ret;
 }
 
-/* A higher sched class took @cpu: place the tasks queued there again */
+/* the kernel removes the scheduler if a task is placed 256 times before it runs */
+#define REENQ_MIN_NS	(500ULL * 1000 * 1000)
+
+/*
+ * A higher sched class took @cpu: place the tasks queued there again, but not
+ * each time. An interrupt thread can run thousands of times per second.
+ */
 void BPF_STRUCT_OPS(cpu_release, s32 cpu, struct scx_cpu_release_args *args)
 {
     struct cpu_ctx *cpuc;
@@ -4900,8 +4907,14 @@ void BPF_STRUCT_OPS(cpu_release, s32 cpu, struct scx_cpu_release_args *args)
     if (args->reason == SCX_CPU_PREEMPT_STOP)
         return;
     cpuc = find_cpu_ctx(cpu);
-    if (cpuc)
+    if (cpuc) {
+        u64 now = scx_bpf_now();
+
         WRITE_ONCE(cpuc->released, 1);
+        if (time_before(now, cpuc->reenq_at + REENQ_MIN_NS))
+            return;
+        cpuc->reenq_at = now;
+    }
     scx_bpf_reenqueue_local();
     /* the local DSQ is empty now, its tasks count again where they are placed */
     if (cpuc)
