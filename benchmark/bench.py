@@ -1,4 +1,4 @@
-"""Benchmark UFS, EEVDF and RR from the database server and track separate baselines."""
+"""Benchmark schedulers with TPC-C or schbench and track separate baselines."""
 import argparse
 import fcntl
 import json
@@ -34,6 +34,7 @@ def arguments():
         cmd.add_argument("--seconds", type=int, help="override measured seconds")
     run.add_argument("--repeat", type=int, help="override trials per benchmark")
     run.add_argument("--label")
+    run.add_argument("--revision", help="build UFS from a trusted local Git ref")
     run.add_argument("--instrument", action="store_true", help="collect Linux, database and JVM counters")
     run.add_argument("--dry-run", action="store_true", help="show the resolved plan offline")
     paired = commands.add_parser("study", help="run instrumented, balanced A/A or A/B pairs")
@@ -64,16 +65,22 @@ def arguments():
 def show_plan(plan):
     width = max(10, *(len(job.name) for job in plan))
     supported = []
-    extra = "  BenchBase CPU IDs" if plan[0].local else ""
-    print(f"{'Profile':<{width}}  CPUs  Clients  Burns  Warmup(s)  Measured(s)  Trials  {'CPU IDs':13}  Priority{extra}")
+    extra = "  BenchBase CPU IDs" if any(isinstance(j, catalog.Benchmark) and j.local for j in plan) else ""
+    if any(isinstance(j, catalog.Benchmark) for j in plan):
+        print(f"{'Profile':<{width}}  CPUs  Clients  Burns  Warmup(s)  Measured(s)  Trials  {'CPU IDs':13}  Priority{extra}")
     for job in plan:
-        priority = "same" if job.same_prio else "mixed" if job.burns else "standalone"
         try:
             mask = cpu_mask(job.cpu_ids)
         except topology.InsufficientCPUs as exc:
             print(f"{job.name:<{width}}  SKIPPED — {exc}")
             continue
         supported.append(job)
+        if isinstance(job, catalog.Schbench):
+            print(f"{job.name}  {len(job.cpu_ids)} logical CPUs ({mask}), background weight 100, "
+                  f"-F {job.footprint_kb} -n {job.operations}, {job.calibration}s calibration, "
+                  f"{job.seconds}s measurement, {job.repeat} trials")
+            continue
+        priority = "same" if job.same_prio else "mixed" if job.burns else "standalone"
         client = "  " + cpu_mask(job.placement["client_cpus"]) if job.local else ""
         print(f"{job.name:<{width}}  {job.cpus:4}  {job.clients:7}  {job.burns:5}"
               f"  {job.warmup:9}  {job.seconds:11}  {job.repeat:6}  {mask:13}  {priority}{client}")
@@ -82,18 +89,28 @@ def show_plan(plan):
 
 def select(args):
     definitions = catalog.load()
-    local = config.local_client()
     if args.action == "list":
+        local = config.local_client()
         print(f"Default profile: {definitions.default}")
         show_plan([definitions.select(name, local=local)[0] for name in definitions.benchmarks])
         for name, members in definitions.suites.items():
             print(f"Suite {name}: {', '.join(members)}")
         return []
     overrides = {key: getattr(args, key, None) for key in catalog.OPTIONS}
-    plan = definitions.select(args.benchmark, args.suite, local=local, **overrides)
+    plan = definitions.select(args.benchmark, args.suite, **overrides)
+    if any(isinstance(j, catalog.Benchmark) for j in plan) and config.local_client():
+        plan = definitions.select(args.benchmark, args.suite, local=True, **overrides)
+    if any(isinstance(j, catalog.Schbench) for j in plan):
+        if args.scheduler == "rr" or getattr(args, "instrument", False):
+            raise ValueError("schbench supports UFS and EEVDF without database instrumentation")
+    if getattr(args, "revision", None) and args.scheduler != "ufs":
+        raise ValueError("--revision is only available for UFS")
     if args.action == "run" and args.label and not re.fullmatch(r"[a-zA-Z0-9_-]{1,60}", args.label):
         raise ValueError("Use a simple label of at most 60 characters")
     print(f"Scheduler: {args.scheduler.upper()}")
+    if getattr(args, "revision", None):
+        args.revision = study.revision(args.revision)
+        print(f"UFS revision: {args.revision[0]}")
     supported = show_plan(plan)
     args.skipped = len(plan) - len(supported)
     return supported
@@ -145,7 +162,7 @@ def main():
                 label = args.label or args.scheduler
                 completed[job.name] = results.experiment(
                     cfg, job.repeat, label, benchmark=job.name, suite=args.suite,
-                    instrument=args.instrument)
+                    instrument=args.instrument, revision=args.revision)
             print(f"{job.name}  {'PASSED' if args.action == 'run' else 'READY'}")
         if args.suite:
             print(f"Completed suite {args.suite} — {len(plan)} successful, {args.skipped} skipped")

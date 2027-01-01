@@ -3,3 +3,6 @@
 /environment/.env
 /environment/secrets/
 /results/
+
+# Local build of the standalone scheduler benchmark
+/tools/schbench/

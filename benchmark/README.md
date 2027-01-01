@@ -11,6 +11,32 @@ connects to PostgreSQL, where a backend process handles its requests. Each
 **background** worker repeatedly runs TPC-H query 17 (Q17) in a PostgreSQL
 procedure. These workers appear as `burns` in the configuration.
 
+## schbench
+
+To reproduce [Figure 7](https://www.vldb.org/pvldb/vol20/p649-scherzinger.pdf#page=10),
+run schbench directly on the scheduler host. You can skip the database,
+Docker and SSH setup. From `benchmark/`, build the paper's revision once.
+
+```bash
+git clone https://kernel.googlesource.com/pub/scm/linux/kernel/git/mason/schbench tools/schbench
+git -C tools/schbench checkout --detach 6300b8f3a8922c61ea6bb2cdfa1901a42c0cc6fc
+make -C tools/schbench
+sudo -v
+python3 bench.py check schbench
+python3 bench.py run schbench --scheduler eevdf
+python3 bench.py run schbench --scheduler ufs
+```
+
+The runner uses sudo to create a temporary cgroup with CPU weight 100.
+Run as a regular user with access to all online logical CPUs and the
+cgroup v2 CPU controller enabled. Each trial calibrates for 10 seconds,
+then measures 90 seconds with `-F 256 -n 5`. Results include requests per
+second and p99.9 wakeup and request latency in microseconds.
+
+Use `--revision baseline` to test a trusted local UFS revision without
+switching branches. Compare the printed IDs with
+`python3 bench.py compare "$EEVDF_ID" "$UFS_ID"`.
+
 ## Getting started
 
 Follow the [installation guide](INSTALL.md) to run both containers on

@@ -45,6 +45,31 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(default.config("ufs"), dict(cpus=list(range(0, 16, 2)), clients=8,
                          burns=8, warmup=10, seconds=60, limit=160, scheduler="ufs"))
 
+    def test_schbench_needs_no_client_or_database(self):
+        self.env.unlink()
+        self.enterContext(patch("framework.schbench.cpus", return_value=[0, 1, 2, 3]))
+        job, = catalog.load().select("schbench")
+        cfg = job.config("eevdf")
+        self.assertEqual((job.repeat, job.calibration, job.seconds, job.footprint_kb, job.operations),
+                         (3, 10, 90, 256, 5))
+        self.assertEqual(cfg["weight"], 100)
+        self.assertNotIn("clients", cfg)
+        self.assertIn("eevdf_schbench_4cpu", results.scenario(cfg))
+        self.assertIn("10s calibration", self.cli("run", "schbench", "--dry-run"))
+        with patch.object(runner, "check", return_value={}), \
+                patch.object(bench.study, "revision", return_value=["a"*40, "baseline"]), \
+                patch.object(results, "experiment") as run:
+            self.cli("run", "schbench", "--revision", "baseline", "--repeat", "1")
+            self.assertEqual(run.call_args.args[1], 1)
+            self.assertEqual(run.call_args.kwargs["revision"], ["a"*40, "baseline"])
+        for options in (["--burns", "1"], ["--warmup", "5"], ["--cpus", "2"],
+                        ["--scheduler", "rr"], ["--instrument"],
+                        ["--scheduler", "eevdf", "--revision", "main"]):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                self.cli("run", "schbench", *options, "--dry-run")
+        with self.assertRaisesRegex(ValueError, "schbench"):
+            self.cli("study", "schbench", "--calibrate", "--dry-run")
+
     def test_oversubscribed_suite_runs_24_clients_and_workers_on_eight_cores(self):
         definitions = catalog.load()
         job, = definitions.select(suite="oversubscribed")
@@ -76,7 +101,7 @@ class CatalogTests(unittest.TestCase):
             self.assertEqual(results.scenario(cfg, "rr"), results.scenario(numa.config("rr")))
         for name in definitions.benchmarks:
             job, = definitions.select(name)
-            if name != numa.name:
+            if isinstance(job, catalog.Benchmark) and name != numa.name:
                 self.assertEqual(job.cpu_ids, list(range(0, job.cpus * 2, 2)))
         self.assertIn("0-23", self.cli("run", numa.name, "--dry-run"))
         smaller, = definitions.select(numa.name, cpus=4)

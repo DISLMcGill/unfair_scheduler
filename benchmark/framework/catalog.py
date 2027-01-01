@@ -4,7 +4,7 @@ from functools import cached_property
 import re
 import tomllib
 
-from . import BENCHMARK_DIR, topology
+from . import BENCHMARK_DIR, schbench, topology
 
 PATH = BENCHMARK_DIR / "benchmarks.toml"
 TIMING = ("warmup", "seconds", "repeat")
@@ -71,10 +71,32 @@ class Benchmark:
         return cfg
 
 
+@dataclass(frozen=True)
+class Schbench:
+    name: str
+    calibration: int
+    seconds: int
+    repeat: int
+    footprint_kb: int
+    operations: int
+
+    @cached_property
+    def cpu_ids(self):
+        return schbench.cpus()
+
+    def config(self, scheduler):
+        if scheduler not in ("ufs", "eevdf"):
+            raise ValueError("schbench supports UFS and EEVDF")
+        return dict(workload="schbench", scheduler=scheduler, cpus=self.cpu_ids, weight=100,
+                    calibration=self.calibration, seconds=self.seconds,
+                    footprint_kb=self.footprint_kb, operations=self.operations,
+                    limit=self.calibration + self.seconds + 90)
+
+
 @dataclass
 class Catalog:
     default: str
-    benchmarks: dict[str, dict[str, int]]
+    benchmarks: dict[str, dict[str, int | str]]
     suites: dict[str, list[str]]
 
     def select(self, benchmark=None, suite=None, *, local=False, **overrides):
@@ -93,6 +115,11 @@ class Catalog:
             if name not in self.benchmarks:
                 raise ValueError(f"Unknown benchmark {name!r}. Run 'python3 bench.py list'")
             values = self.benchmarks[name] | overrides
+            if values.pop("kind", None) == "schbench":
+                check_table("schbench overrides", overrides, ("seconds", "repeat"))
+                validate_options(name, values)
+                plan.append(Schbench(name, **values))
+                continue
             validate_options(name, values)
             values.setdefault("clients", values["cpus"])
             values.setdefault("burns", values["cpus"])
@@ -114,6 +141,14 @@ def load():
         raise ValueError("Define at least one [benchmarks.NAME] in benchmarks.toml")
     for name, profile in benchmarks.items():
         check_name(name)
+        if isinstance(profile, dict) and profile.get("kind") == "schbench":
+            required = {"calibration", "footprint_kb", "operations"}
+            check_table(name, profile, required | {"kind", "seconds", "repeat"})
+            if missing := required - profile.keys():
+                raise ValueError(f"{name} requires {', '.join(sorted(missing))}")
+            validate_options(name, {k: v for k, v in profile.items() if k != "kind"})
+            benchmarks[name] = {k: timing[k] for k in ("repeat", "seconds")} | profile
+            continue
         check_table(name, profile, OPTIONS)
         validate_options(name, profile)
         if "cpus" not in profile:

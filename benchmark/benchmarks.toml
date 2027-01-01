@@ -54,3 +54,12 @@ full = [
     "tpcc_standalone",
     "tpcc_24_same_prio",
 ]
+
+# Figure 7 runs locally on all online logical CPUs, including SMT siblings.
+# Separate calibration and measurement processes. No database or client.
+[benchmarks.schbench]
+kind = "schbench"
+calibration = 10
+seconds = 90
+footprint_kb = 256
+operations = 5

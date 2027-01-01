@@ -13,7 +13,7 @@ import sys
 import threading
 import time
 
-from . import BENCHMARK_DIR, FRAMEWORK_DIR, config
+from . import BENCHMARK_DIR, FRAMEWORK_DIR, config, schbench
 from .server import cpu_mask
 
 REPO = BENCHMARK_DIR.parent
@@ -55,26 +55,31 @@ def helper(side, cfg, token=None):
     return cmd, code
 
 
-def check_idle():
+def check_idle(*, database=True):
     require(read(SCX / "state") == "disabled", "Another sched_ext scheduler is attached")
+    if not database:
+        return
     for group in GROUPS:
         require(not read(CG / group / "cgroup.procs"), f"Existing tasks in {group}")
 
 
 def check(cfg):
-    site = config.load()
-    cfg = dict(cfg, endpoint=site.endpoint())
-    check_idle()
-    require(site.local == ("client_cpus" in cfg), "Client mode changed after CPU selection")
-    require(shutil.which("docker"), "Missing docker")
-    if not site.local:
-        require(shutil.which("ssh"), "Missing ssh")
+    native = cfg.get("workload") == "schbench"
+    check_idle(database=not native)
     if cfg["scheduler"] == "ufs":
         for executable in ("make", "clang", "bpftool", "sudo", "pkg-config"):
             require(shutil.which(executable), f"Missing {executable}")
         require((REPO / "vmlinux.h").exists() and (REPO / kernel_dir()).is_dir(),
                 "Missing build headers. See the scheduler build instructions in ../README.md")
         sp.run(["sudo", "-n", "true"], timeout=5, check=True)
+    if native:
+        return schbench.check()
+    site = config.load()
+    cfg = dict(cfg, endpoint=site.endpoint())
+    require(site.local == ("client_cpus" in cfg), "Client mode changed after CPU selection")
+    require(shutil.which("docker"), "Missing docker")
+    if not site.local:
+        require(shutil.which("ssh"), "Missing ssh")
     require(sp.check_output(["docker", "inspect", "-f", "{{.HostConfig.PidMode}}",
                              site.server_container], timeout=10, text=True).strip() == "host",
             "Server container must share host PIDs")
@@ -173,7 +178,7 @@ def verify_scheduler(proc, seq):
 
 @contextmanager
 def scheduler(folder, cfg, build_dir=None):
-    check_idle()
+    check_idle(database=cfg.get("workload") != "schbench")
     if cfg["scheduler"] != "ufs":
         seq = read(SCX / "enable_seq")
         verify_scheduler(None, seq)
@@ -334,6 +339,10 @@ def check_groups(cfg, assigned, tasks):
 def trial(folder, cfg, token, build_dir=None):
     folder.mkdir()
     (folder / "token").write_text(token)
+    if cfg.get("workload") == "schbench":
+        with scheduler(folder, cfg, build_dir) as loader:
+            ops = (read(SCX / "root/ops"),) if loader[0] else ("disabled",)
+            return schbench.run(folder, cfg, ops, lambda: verify_scheduler(*loader))
     before = [read(CG / group / "cpuset.cpus") for group in GROUPS]
     try:
         with scheduler(folder, cfg, build_dir) as loader:

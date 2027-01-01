@@ -54,7 +54,10 @@ def run(args):
                 or args.seed is not None or args.pairs is not None):
             raise ValueError("Resume uses only the stored plan")
     profile = plan["profile"] if args.resume else args.benchmark
-    job, = catalog.load().select(profile, local=config.local_client())
+    definitions = catalog.load()
+    if definitions.benchmarks.get(profile or definitions.default, {}).get("kind") == "schbench":
+        raise ValueError("Paired database studies do not support schbench. Use run schbench --revision REF")
+    job, = definitions.select(profile, local=config.local_client())
     # Check capacity before resolving Git refs or writing a plan.
     try:
         placement = job.placement

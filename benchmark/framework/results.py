@@ -11,7 +11,7 @@ import statistics
 import subprocess
 from tempfile import TemporaryDirectory
 
-from . import BENCHMARK_DIR, runner
+from . import BENCHMARK_DIR, runner, schbench
 
 ROOT = BENCHMARK_DIR / "results"
 
@@ -38,6 +38,8 @@ def scenario(cfg, scheduler=None):
     if cfg.get("same_prio"):
         prefix += "same_prio_"
     signature = hashlib.sha256(json.dumps(workload_config(cfg), sort_keys=True).encode()).hexdigest()[:16]
+    if cfg.get("workload") == "schbench":
+        return f"{prefix}schbench_{len(cfg['cpus'])}cpu_{cfg['seconds']}s_{signature}"
     return (f"{prefix}{len(cfg['cpus'])}cpu_{cfg['clients']}tpcc_{cfg['burns']}udf_"
             f"{cfg['warmup']}w_{cfg['seconds']}s_{signature}")
 
@@ -95,8 +97,12 @@ def experiment(cfg, repeat, label, *, benchmark=None, suite=None, instrument=Fal
                 sub = folder / f"run_{i+1:03}"
                 trial_cfg = cfg | {"instrument": True} if instrument else cfg
                 row = runner.trial(sub, trial_cfg, token, build_dir)
-                print(f"{row['tpcc_req_s']:.1f} req/s, p99 {row['p99_ms']:.3f} ms, "
-                      f"{row['udf_runs']} UDF completions", flush=True)
+                if cfg.get("workload") == "schbench":
+                    print(f"{row['schbench_req_s']:.2f} req/s, p99.9 wakeup {row['wake_p999_us']} µs, "
+                          f"request {row['request_p999_us']} µs", flush=True)
+                else:
+                    print(f"{row['tpcc_req_s']:.1f} req/s, p99 {row['p99_ms']:.3f} ms, "
+                          f"{row['udf_runs']} UDF completions", flush=True)
                 save(sub / "summary.json", row)
                 metadata["trials"].append(row)
                 save(folder / "metadata.json", metadata)
@@ -119,9 +125,10 @@ def experiment(cfg, repeat, label, *, benchmark=None, suite=None, instrument=Fal
             writer = csv.writer(log)
             if log.tell() == 0:
                 writer.writerow(["id", "scenario", "status", "completed", "commit", "median_req_s"])
+            rate = "schbench_req_s" if cfg.get("workload") == "schbench" else "tpcc_req_s"
             writer.writerow([identifier, metadata["scenario"], metadata["status"],
                              len(metadata["trials"]), metadata.get("commit"),
-                             metadata.get("summary", {}).get("tpcc_req_s", {}).get("median")])
+                             metadata.get("summary", {}).get(rate, {}).get("median")])
     if not quiet:
         describe(metadata["summary"])
     return identifier
@@ -135,7 +142,16 @@ def record(identifier):
         raise ValueError(f"{identifier} has incomplete or invalid trials")
     # Check the per-trial logs before comparing or promoting a result.
     for i in range(1, data["repeat"] + 1):
-        runner.check_histograms(ROOT / "experiments" / identifier / f"run_{i:03}" / "client.log")
+        folder = ROOT / "experiments" / identifier / f"run_{i:03}"
+        cfg = data["config"]
+        if cfg.get("workload") == "schbench":
+            ops = runner.OPS_NAMES if cfg["scheduler"] == "ufs" else ("disabled",)
+            if schbench.read_trial(folder, cfg, ops) != data["trials"][i - 1]:
+                raise ValueError(f"schbench raw results disagree with {identifier}")
+        else:
+            runner.check_histograms(folder / "client.log")
+    if data["config"].get("workload") == "schbench":
+        data["summary"] = aggregate(data["trials"])
     return data
 
 
