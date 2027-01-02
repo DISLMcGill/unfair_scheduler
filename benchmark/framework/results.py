@@ -141,17 +141,20 @@ def record(identifier):
     if data["status"] != "valid" or len(data["trials"]) != data["repeat"]:
         raise ValueError(f"{identifier} has incomplete or invalid trials")
     # Check the per-trial logs before comparing or promoting a result.
+    rows = []
     for i in range(1, data["repeat"] + 1):
         folder = ROOT / "experiments" / identifier / f"run_{i:03}"
         cfg = data["config"]
         if cfg.get("workload") == "schbench":
             ops = runner.OPS_NAMES if cfg["scheduler"] == "ufs" else ("disabled",)
-            if schbench.read_trial(folder, cfg, ops) != data["trials"][i - 1]:
+            rows.append(schbench.read_trial(folder, cfg, ops))
+            # Older results lack some percentiles. The raw report has them.
+            if not data["trials"][i - 1].items() <= rows[-1].items():
                 raise ValueError(f"schbench raw results disagree with {identifier}")
         else:
             runner.check_histograms(folder / "client.log")
     if data["config"].get("workload") == "schbench":
-        data["summary"] = aggregate(data["trials"])
+        data["summary"] = aggregate(rows)
     return data
 
 

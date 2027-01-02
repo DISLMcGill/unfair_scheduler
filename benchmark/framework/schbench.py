@@ -15,6 +15,9 @@ REVISION = "6300b8f3a8922c61ea6bb2cdfa1901a42c0cc6fc"
 SOURCE = BENCHMARK_DIR / "tools/schbench"
 BINARY = SOURCE / "schbench"
 CGROUP = Path("/sys/fs/cgroup")
+LATENCIES = {f"{name}_{key}_us": f"{report}_latency_pct{percentile}"
+             for name, report in (("wake", "wakeup"), ("request", "request"))
+             for key, percentile in (("p50", "50.0"), ("p99", "99.0"), ("p999", "99.9"))}
 
 
 def cpus():
@@ -73,8 +76,7 @@ def parse(folder, phase, cfg, ops):
     log = (folder / f"{phase}.log").read_text()
     try:
         data = report["int"]
-        wake = data["wakeup_latency_pct99.9"]
-        request = data["request_latency_pct99.9"]
+        latencies = {key: data[name] for key, name in LATENCIES.items()}
         elapsed = data["runtime"]
         active = report["normal"]["sched_ext"]
         cmdline = report["normal"]["cmdline"]
@@ -87,9 +89,9 @@ def parse(folder, phase, cfg, ops):
     rates = re.findall(r"^average rps: ([0-9]+(?:\.[0-9]+)?)$", log, re.M)
     threads = re.findall(r"^setting worker threads to (\d+)$", log, re.M)
     if (threads != [str(len(cfg["cpus"]))] or len(rates) != 1 or float(rates[0]) <= 0
-            or any(type(v) is not int or v < 0 for v in (wake, request))):
+            or any(type(v) is not int or v < 0 for v in latencies.values())):
         raise ValueError(f"Invalid schbench {phase} counters or worker count")
-    return dict(schbench_req_s=float(rates[0]), wake_p999_us=wake, request_p999_us=request)
+    return dict(schbench_req_s=float(rates[0]), **latencies)
 
 
 def read_trial(folder, cfg, ops):

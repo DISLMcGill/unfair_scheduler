@@ -31,7 +31,8 @@ The runner uses sudo to create a temporary cgroup with CPU weight 100.
 Run as a regular user with access to all online logical CPUs and the
 cgroup v2 CPU controller enabled. Each trial calibrates for 10 seconds,
 then measures 90 seconds with `-F 256 -n 5`. Results include requests per
-second and p99.9 wakeup and request latency in microseconds.
+second and the p50, p99 and p99.9 wakeup and request latency in
+microseconds.
 
 Use `--revision baseline` to test a trusted local UFS revision without
 switching branches. Compare the printed IDs with

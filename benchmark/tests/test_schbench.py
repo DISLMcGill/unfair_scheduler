@@ -18,6 +18,8 @@ class SchbenchTests(unittest.TestCase):
     def report(self, phase="measurement", *, ops="weightedcg", workers=96, **overrides):
         calibration = phase == "calibration"
         data = {"runtime": 10 if calibration else 90, "rps_pct50.0": 8024,
+                "wakeup_latency_pct50.0": 9, "wakeup_latency_pct99.0": 211,
+                "request_latency_pct50.0": 11344, "request_latency_pct99.0": 12080,
                 "wakeup_latency_pct99.9": 900 if calibration else 507,
                 "request_latency_pct99.9": 18880 if calibration else 12464}
         flags = "--calibrate -r 10" if calibration else "-r 90"
@@ -32,7 +34,8 @@ class SchbenchTests(unittest.TestCase):
         self.report("calibration")
         self.report()
         self.assertEqual(schbench.read_trial(self.root, self.cfg, {"weightedcg"}),
-                         dict(schbench_req_s=8118.18, wake_p999_us=507, request_p999_us=12464))
+                         dict(schbench_req_s=8118.18, wake_p50_us=9, wake_p99_us=211, wake_p999_us=507,
+                              request_p50_us=11344, request_p99_us=12080, request_p999_us=12464))
         with self.assertRaisesRegex(ValueError, "command"):
             schbench.read_trial(self.root, self.cfg | {"operations": 4}, {"weightedcg"})
         self.report("calibration", workers=48)
@@ -41,7 +44,8 @@ class SchbenchTests(unittest.TestCase):
 
     def test_rejects_mismatched_metadata_or_invalid_counters(self):
         for changes in (dict(ops="disabled"), dict(runtime=10), dict(workers=95),
-                        {"wakeup_latency_pct99.9": -1}, {"request_latency_pct99.9": None}):
+                        {"wakeup_latency_pct99.9": -1}, {"request_latency_pct99.9": None},
+                        {"wakeup_latency_pct50.0": None}, {"request_latency_pct99.0": -1}):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 self.report(**changes)
                 schbench.parse(self.root, "measurement", self.cfg, {"weightedcg"})
@@ -62,11 +66,14 @@ class SchbenchTests(unittest.TestCase):
             cfg = dict(self.cfg, workload="schbench", scheduler=mode,
                        schbench_sha256="same", weight=100)
             row = schbench.read_trial(self.root, cfg, {ops})
+            if mode == "eevdf":  # recorded before p50 and p99 were kept
+                row = {k: v for k, v in row.items() if "_p50_" not in k and "_p99_" not in k}
             data = dict(id=mode, config=cfg, repeat=1, status="valid", trials=[row])
             results.save(folder / "metadata.json", data)
         with patch("builtins.print") as output:
             results.compare("eevdf", "ufs")
             self.assertIn("request_p999_us", str(output.call_args_list))
+            self.assertIn("wake_p50_us", str(output.call_args_list))
         cfg["schbench_sha256"] = "different"
         results.save(folder / "metadata.json", data)
         with self.assertRaisesRegex(ValueError, "environment differs"):
